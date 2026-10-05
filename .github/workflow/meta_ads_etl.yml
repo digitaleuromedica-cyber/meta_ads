@@ -1,0 +1,63 @@
+name: Meta Ads to BigQuery ETL
+
+on:
+  # Manual trigger untuk testing terlebih dahulu.
+  workflow_dispatch:
+
+jobs:
+  run-meta-ads-pipeline:
+    runs-on: ubuntu-24.04
+
+    env:
+      # Secret
+      META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+
+      # ETL configuration
+      GCP_PROJECT_ID: euromedica-495509
+      BQ_DATASET_ID: raw
+      META_API_VERSION: v20.0
+      INSIGHT_LOOKBACK_DAYS: "7"
+
+    steps:
+      # ======================================================
+      # 1. CHECKOUT REPOSITORY
+      # ======================================================
+
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      # ======================================================
+      # 2. SETUP PYTHON
+      # ======================================================
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # ======================================================
+      # 3. INSTALL DEPENDENCIES
+      # ======================================================
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ======================================================
+      # 4. AUTHENTICATE GOOGLE CLOUD
+      # ======================================================
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      # ======================================================
+      # 5. RUN META ADS ETL
+      # ======================================================
+
+      - name: Run Meta Ads ETL
+        run: |
+          python src/meta_ads_etl.py
