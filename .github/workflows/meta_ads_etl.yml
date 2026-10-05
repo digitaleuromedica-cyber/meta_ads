@@ -1,7 +1,11 @@
 name: Meta Ads to BigQuery ETL
 
 on:
-  # Manual trigger untuk testing terlebih dahulu.
+  schedule:
+    # Berjalan setiap hari pukul 03:00 WIB (20:00 UTC)
+    - cron: '0 20 * * *'
+
+  # Tetap tersedia untuk manual testing / rerun
   workflow_dispatch:
 
 jobs:
@@ -9,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     env:
-      # Secret
+      # Secrets
       META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
 
       # ETL configuration
