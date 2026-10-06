@@ -269,6 +269,25 @@ def to_decimal(value):
     )
 
 
+def to_nullable_decimal(value):
+
+    if value is None or pd.isna(value):
+        return None
+
+    text = str(value).strip()
+
+    if text == "":
+        return None
+
+    return (
+        Decimal(text)
+        .quantize(
+            Decimal("0.000001"),
+            rounding=ROUND_HALF_UP,
+        )
+    )
+
+
 def get_action_value(
     actions,
     action_type,
@@ -607,6 +626,11 @@ def extract_adsets(
             "effective_status",
             "created_time",
             "updated_time",
+            "start_time",
+            "end_time",
+            "daily_budget",
+            "lifetime_budget",
+            "budget_remaining",
         ]),
         "limit": 500,
     }
@@ -663,6 +687,31 @@ def extract_adsets(
             "updated_time":
                 row.get(
                     "updated_time"
+                ),
+
+            "start_time":
+                row.get(
+                    "start_time"
+                ),
+
+            "end_time":
+                row.get(
+                    "end_time"
+                ),
+
+            "daily_budget":
+                row.get(
+                    "daily_budget"
+                ),
+
+            "lifetime_budget":
+                row.get(
+                    "lifetime_budget"
+                ),
+
+            "budget_remaining":
+                row.get(
+                    "budget_remaining"
                 ),
 
             "etl_loaded_at":
@@ -972,6 +1021,40 @@ def normalize_master_dataframe(
                 utc=True,
                 errors="raise",
             )
+        )
+
+    return dataframe
+
+
+def normalize_adset_dataframe(
+    dataframe,
+):
+
+    for column in [
+        "created_time",
+        "updated_time",
+        "start_time",
+        "end_time",
+        "etl_loaded_at",
+    ]:
+
+        dataframe[column] = (
+            pd.to_datetime(
+                dataframe[column],
+                utc=True,
+                errors="coerce",
+            )
+        )
+
+    for column in [
+        "daily_budget",
+        "lifetime_budget",
+        "budget_remaining",
+    ]:
+
+        dataframe[column] = (
+            dataframe[column]
+            .apply(to_nullable_decimal)
         )
 
     return dataframe
@@ -1304,6 +1387,26 @@ ADSET_SCHEMA = [
         "TIMESTAMP",
     ),
     bigquery.SchemaField(
+        "start_time",
+        "TIMESTAMP",
+    ),
+    bigquery.SchemaField(
+        "end_time",
+        "TIMESTAMP",
+    ),
+    bigquery.SchemaField(
+        "daily_budget",
+        "NUMERIC",
+    ),
+    bigquery.SchemaField(
+        "lifetime_budget",
+        "NUMERIC",
+    ),
+    bigquery.SchemaField(
+        "budget_remaining",
+        "NUMERIC",
+    ),
+    bigquery.SchemaField(
         "etl_loaded_at",
         "TIMESTAMP",
     ),
@@ -1589,6 +1692,21 @@ def merge_adsets():
             T.updated_time =
                 S.updated_time,
 
+            T.start_time =
+                S.start_time,
+
+            T.end_time =
+                S.end_time,
+
+            T.daily_budget =
+                S.daily_budget,
+
+            T.lifetime_budget =
+                S.lifetime_budget,
+
+            T.budget_remaining =
+                S.budget_remaining,
+
             T.etl_loaded_at =
                 S.etl_loaded_at
 
@@ -1603,6 +1721,11 @@ def merge_adsets():
             effective_status,
             created_time,
             updated_time,
+            start_time,
+            end_time,
+            daily_budget,
+            lifetime_budget,
+            budget_remaining,
             etl_loaded_at
         )
 
@@ -1616,6 +1739,11 @@ def merge_adsets():
             S.effective_status,
             S.created_time,
             S.updated_time,
+            S.start_time,
+            S.end_time,
+            S.daily_budget,
+            S.lifetime_budget,
+            S.budget_remaining,
             S.etl_loaded_at
         )
     """
@@ -2318,7 +2446,7 @@ def main():
     )
 
     adsets = (
-        normalize_master_dataframe(
+        normalize_adset_dataframe(
             adsets
         )
     )
