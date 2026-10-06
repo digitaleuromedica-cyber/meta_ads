@@ -1,27 +1,30 @@
-"""
-Meta Ads -> BigQuery Production ETL
-
-Sources:
-- Meta Marketing API
-
-Businesses:
-- ESC
-- ESL
-
-Destination tables:
-- raw.meta_campaigns
-- raw.meta_adsets
-- raw.meta_ads
-- raw.meta_ads_insights_daily
-
-Strategy:
-- Campaigns: MERGE
-- Adsets: MERGE
-- Ads: MERGE
-- Insights: rolling lookback + MERGE
-- Historical master rows are preserved.
-- Final tables are never truncated.
-"""
+# ============================================================
+# META ADS -> BIGQUERY PRODUCTION ETL
+# ============================================================
+#
+# Sources:
+# - Meta Marketing API
+#
+# Businesses:
+# - ESC
+# - ESL
+#
+# Destination tables:
+# - raw.meta_campaigns
+# - raw.meta_adsets
+# - raw.meta_ads
+# - raw.meta_ads_insights_daily
+# - raw.meta_ads_historical_budget
+#
+# Strategy:
+# - Campaigns: MERGE
+# - Adsets: MERGE
+# - Ads: MERGE
+# - Insights: rolling lookback + MERGE
+# - Adset budgets: daily historical snapshot + MERGE
+# - Historical master rows are preserved.
+# - Final tables are never truncated.
+# ============================================================
 
 import json
 import logging
@@ -51,9 +54,7 @@ logging.basicConfig(
     ),
 )
 
-logger = logging.getLogger(
-    "meta_ads_etl"
-)
+logger = logging.getLogger("meta_ads_etl")
 
 
 # ============================================================
@@ -123,6 +124,12 @@ INSIGHTS_TABLE = (
     f"{PROJECT_ID}."
     f"{DATASET_ID}."
     f"meta_ads_insights_daily"
+)
+
+ADSET_BUDGET_SNAPSHOT_TABLE = (
+    f"{PROJECT_ID}."
+    f"{DATASET_ID}."
+    f"meta_ads_historical_budget"
 )
 
 
@@ -205,14 +212,12 @@ client = bigquery.Client(
 def validate_environment():
 
     if not META_ACCESS_TOKEN:
-
         raise RuntimeError(
             "META_ACCESS_TOKEN environment "
             "variable is not configured."
         )
 
     if INSIGHT_LOOKBACK_DAYS < 1:
-
         raise RuntimeError(
             "INSIGHT_LOOKBACK_DAYS "
             "must be >= 1."
@@ -304,7 +309,6 @@ def get_action_value(
             action.get("action_type")
             == action_type
         ):
-
             total += safe_float(
                 action.get(
                     "value",
@@ -312,9 +316,7 @@ def get_action_value(
                 )
             )
 
-    return int(
-        round(total)
-    )
+    return int(round(total))
 
 
 # ============================================================
@@ -334,7 +336,6 @@ def meta_get(
     )
 
     if "access_token=" not in url:
-
         request_params[
             "access_token"
         ] = META_ACCESS_TOKEN
@@ -367,7 +368,6 @@ def meta_get(
                     )
                     and "error" in payload
                 ):
-
                     raise RuntimeError(
                         "Meta API error: "
                         f"{payload['error']}"
@@ -410,7 +410,6 @@ def meta_get(
                 and response.status_code
                 != 429
             ):
-
                 raise RuntimeError(
                     error_text
                 )
@@ -427,7 +426,6 @@ def meta_get(
         ) as exc:
 
             if attempt >= max_retries:
-
                 raise RuntimeError(
                     "Meta API request failed "
                     f"after {max_retries} attempts: "
@@ -479,9 +477,7 @@ def fetch_paginated(
             [],
         )
 
-        output.extend(
-            data
-        )
+        output.extend(data)
 
         logger.info(
             "Page %s: %s rows",
@@ -1104,9 +1100,6 @@ def normalize_insights_dataframe(
             .astype("int64")
         )
 
-    # BigQuery NUMERIC must be loaded as Decimal,
-    # not float. This prevents PyArrow conversion
-    # errors observed during the production test.
     dataframe["spend"] = (
         dataframe["spend"]
         .apply(to_decimal)
@@ -1596,26 +1589,13 @@ def merge_campaigns():
 
     WHEN MATCHED THEN
         UPDATE SET
-            T.business =
-                S.business,
-
-            T.campaign_name =
-                S.campaign_name,
-
-            T.status =
-                S.status,
-
-            T.effective_status =
-                S.effective_status,
-
-            T.created_time =
-                S.created_time,
-
-            T.updated_time =
-                S.updated_time,
-
-            T.etl_loaded_at =
-                S.etl_loaded_at
+            T.business = S.business,
+            T.campaign_name = S.campaign_name,
+            T.status = S.status,
+            T.effective_status = S.effective_status,
+            T.created_time = S.created_time,
+            T.updated_time = S.updated_time,
+            T.etl_loaded_at = S.etl_loaded_at
 
     WHEN NOT MATCHED THEN
         INSERT (
@@ -1671,44 +1651,19 @@ def merge_adsets():
 
     WHEN MATCHED THEN
         UPDATE SET
-            T.business =
-                S.business,
-
-            T.campaign_id =
-                S.campaign_id,
-
-            T.adset_name =
-                S.adset_name,
-
-            T.status =
-                S.status,
-
-            T.effective_status =
-                S.effective_status,
-
-            T.created_time =
-                S.created_time,
-
-            T.updated_time =
-                S.updated_time,
-
-            T.start_time =
-                S.start_time,
-
-            T.end_time =
-                S.end_time,
-
-            T.daily_budget =
-                S.daily_budget,
-
-            T.lifetime_budget =
-                S.lifetime_budget,
-
-            T.budget_remaining =
-                S.budget_remaining,
-
-            T.etl_loaded_at =
-                S.etl_loaded_at
+            T.business = S.business,
+            T.campaign_id = S.campaign_id,
+            T.adset_name = S.adset_name,
+            T.status = S.status,
+            T.effective_status = S.effective_status,
+            T.created_time = S.created_time,
+            T.updated_time = S.updated_time,
+            T.start_time = S.start_time,
+            T.end_time = S.end_time,
+            T.daily_budget = S.daily_budget,
+            T.lifetime_budget = S.lifetime_budget,
+            T.budget_remaining = S.budget_remaining,
+            T.etl_loaded_at = S.etl_loaded_at
 
     WHEN NOT MATCHED THEN
         INSERT (
@@ -1774,32 +1729,15 @@ def merge_ads():
 
     WHEN MATCHED THEN
         UPDATE SET
-            T.business =
-                S.business,
-
-            T.campaign_id =
-                S.campaign_id,
-
-            T.adset_id =
-                S.adset_id,
-
-            T.ad_name =
-                S.ad_name,
-
-            T.status =
-                S.status,
-
-            T.effective_status =
-                S.effective_status,
-
-            T.created_time =
-                S.created_time,
-
-            T.updated_time =
-                S.updated_time,
-
-            T.etl_loaded_at =
-                S.etl_loaded_at
+            T.business = S.business,
+            T.campaign_id = S.campaign_id,
+            T.adset_id = S.adset_id,
+            T.ad_name = S.ad_name,
+            T.status = S.status,
+            T.effective_status = S.effective_status,
+            T.created_time = S.created_time,
+            T.updated_time = S.updated_time,
+            T.etl_loaded_at = S.etl_loaded_at
 
     WHEN NOT MATCHED THEN
         INSERT (
@@ -1858,32 +1796,15 @@ def merge_insights():
 
     WHEN MATCHED THEN
         UPDATE SET
-            T.business =
-                S.business,
-
-            T.campaign_id =
-                S.campaign_id,
-
-            T.adset_id =
-                S.adset_id,
-
-            T.spend =
-                S.spend,
-
-            T.impressions =
-                S.impressions,
-
-            T.reach =
-                S.reach,
-
-            T.clicks =
-                S.clicks,
-
-            T.leads =
-                S.leads,
-
-            T.updated_at =
-                S.updated_at
+            T.business = S.business,
+            T.campaign_id = S.campaign_id,
+            T.adset_id = S.adset_id,
+            T.spend = S.spend,
+            T.impressions = S.impressions,
+            T.reach = S.reach,
+            T.clicks = S.clicks,
+            T.leads = S.leads,
+            T.updated_at = S.updated_at
 
     WHEN NOT MATCHED THEN
         INSERT (
@@ -1929,6 +1850,352 @@ def merge_insights():
 
 
 # ============================================================
+# ADSET BUDGET DAILY SNAPSHOT
+# ============================================================
+
+def merge_adset_budget_snapshot():
+
+    logger.info(
+        "Creating daily adset budget snapshot."
+    )
+
+    query = f"""
+    MERGE `{ADSET_BUDGET_SNAPSHOT_TABLE}` AS T
+
+    USING (
+        SELECT
+            CURRENT_DATE('Asia/Jakarta')
+                AS snapshot_date,
+
+            s.ad_account_id,
+            s.business,
+            s.campaign_id,
+            c.campaign_name,
+            s.adset_id,
+            s.adset_name,
+            s.start_time,
+            s.end_time,
+            s.daily_budget,
+            s.lifetime_budget,
+            s.budget_remaining,
+
+            CASE
+                WHEN COALESCE(
+                    s.daily_budget,
+                    NUMERIC '0'
+                ) > 0
+                    THEN s.daily_budget
+
+                WHEN COALESCE(
+                    s.lifetime_budget,
+                    NUMERIC '0'
+                ) > 0
+                    THEN s.lifetime_budget
+
+                ELSE NULL
+            END AS ad_set_budget,
+
+            CASE
+                WHEN COALESCE(
+                    s.daily_budget,
+                    NUMERIC '0'
+                ) > 0
+                    THEN 'Daily'
+
+                WHEN COALESCE(
+                    s.lifetime_budget,
+                    NUMERIC '0'
+                ) > 0
+                    THEN 'Lifetime'
+
+                ELSE 'Using campaign budget'
+            END AS ad_set_budget_type,
+
+            CURRENT_TIMESTAMP()
+                AS snapshot_at
+
+        FROM `{STAGING_ADSET_TABLE}` AS s
+
+        LEFT JOIN `{CAMPAIGN_TABLE}` AS c
+            ON s.ad_account_id =
+                c.ad_account_id
+           AND s.campaign_id =
+                c.campaign_id
+
+        WHERE s.business IN (
+            'ESC',
+            'ESL'
+        )
+    ) AS S
+
+    ON
+        T.snapshot_date = S.snapshot_date
+        AND T.ad_account_id =
+            S.ad_account_id
+        AND T.adset_id =
+            S.adset_id
+
+    WHEN MATCHED THEN
+        UPDATE SET
+            T.business =
+                S.business,
+
+            T.campaign_id =
+                S.campaign_id,
+
+            T.campaign_name =
+                S.campaign_name,
+
+            T.adset_name =
+                S.adset_name,
+
+            T.start_time =
+                S.start_time,
+
+            T.end_time =
+                S.end_time,
+
+            T.daily_budget =
+                S.daily_budget,
+
+            T.lifetime_budget =
+                S.lifetime_budget,
+
+            T.budget_remaining =
+                S.budget_remaining,
+
+            T.ad_set_budget =
+                S.ad_set_budget,
+
+            T.ad_set_budget_type =
+                S.ad_set_budget_type,
+
+            T.snapshot_at =
+                S.snapshot_at
+
+    WHEN NOT MATCHED THEN
+        INSERT (
+            snapshot_date,
+            ad_account_id,
+            business,
+            campaign_id,
+            campaign_name,
+            adset_id,
+            adset_name,
+            start_time,
+            end_time,
+            daily_budget,
+            lifetime_budget,
+            budget_remaining,
+            ad_set_budget,
+            ad_set_budget_type,
+            snapshot_at
+        )
+
+        VALUES (
+            S.snapshot_date,
+            S.ad_account_id,
+            S.business,
+            S.campaign_id,
+            S.campaign_name,
+            S.adset_id,
+            S.adset_name,
+            S.start_time,
+            S.end_time,
+            S.daily_budget,
+            S.lifetime_budget,
+            S.budget_remaining,
+            S.ad_set_budget,
+            S.ad_set_budget_type,
+            S.snapshot_at
+        )
+    """
+
+    client.query(
+        query
+    ).result()
+
+    logger.info(
+        "Adset budget snapshot MERGE completed."
+    )
+
+
+def validate_adset_budget_snapshot():
+
+    logger.info(
+        "Validating daily adset budget snapshot."
+    )
+
+    query = f"""
+    WITH expected AS (
+
+        SELECT
+            business,
+            COUNT(*) AS expected_rows,
+            COUNT(DISTINCT adset_id)
+                AS expected_unique_adsets
+
+        FROM `{STAGING_ADSET_TABLE}`
+
+        WHERE business IN (
+            'ESC',
+            'ESL'
+        )
+
+        GROUP BY business
+    ),
+
+    actual AS (
+
+        SELECT
+            business,
+            COUNT(*) AS actual_rows,
+            COUNT(DISTINCT adset_id)
+                AS actual_unique_adsets,
+
+            COUNTIF(
+                ad_set_budget_type = 'Daily'
+            ) AS daily_budget,
+
+            COUNTIF(
+                ad_set_budget_type = 'Lifetime'
+            ) AS lifetime_budget,
+
+            COUNTIF(
+                ad_set_budget_type =
+                    'Using campaign budget'
+            ) AS campaign_budget
+
+        FROM `{ADSET_BUDGET_SNAPSHOT_TABLE}`
+
+        WHERE
+            snapshot_date =
+                CURRENT_DATE(
+                    'Asia/Jakarta'
+                )
+
+            AND business IN (
+                'ESC',
+                'ESL'
+            )
+
+        GROUP BY business
+    )
+
+    SELECT
+        e.business,
+        e.expected_rows,
+        COALESCE(
+            a.actual_rows,
+            0
+        ) AS actual_rows,
+
+        e.expected_unique_adsets,
+
+        COALESCE(
+            a.actual_unique_adsets,
+            0
+        ) AS actual_unique_adsets,
+
+        COALESCE(
+            a.daily_budget,
+            0
+        ) AS daily_budget,
+
+        COALESCE(
+            a.lifetime_budget,
+            0
+        ) AS lifetime_budget,
+
+        COALESCE(
+            a.campaign_budget,
+            0
+        ) AS campaign_budget
+
+    FROM expected AS e
+
+    LEFT JOIN actual AS a
+        USING (business)
+
+    ORDER BY
+        e.business
+    """
+
+    result = (
+        client
+        .query(query)
+        .to_dataframe()
+    )
+
+    if result.empty:
+
+        raise RuntimeError(
+            "Adset budget snapshot "
+            "validation returned zero rows."
+        )
+
+    logger.info(
+        "Adset budget snapshot validation:\n%s",
+        result.to_string(
+            index=False
+        ),
+    )
+
+    for row in result.itertuples(
+        index=False
+    ):
+
+        if (
+            int(row.expected_rows)
+            != int(row.actual_rows)
+        ):
+            raise RuntimeError(
+                "Adset budget snapshot row "
+                f"count mismatch for "
+                f"{row.business}. "
+                f"Expected="
+                f"{row.expected_rows}, "
+                f"Actual="
+                f"{row.actual_rows}"
+            )
+
+        if (
+            int(row.expected_unique_adsets)
+            != int(
+                row.actual_unique_adsets
+            )
+        ):
+            raise RuntimeError(
+                "Adset budget snapshot "
+                "unique adset mismatch for "
+                f"{row.business}."
+            )
+
+        classified_total = (
+            int(row.daily_budget)
+            + int(row.lifetime_budget)
+            + int(row.campaign_budget)
+        )
+
+        if (
+            classified_total
+            != int(row.actual_rows)
+        ):
+            raise RuntimeError(
+                "Adset budget snapshot "
+                "classification mismatch for "
+                f"{row.business}. "
+                f"Rows={row.actual_rows}, "
+                f"Classified="
+                f"{classified_total}"
+            )
+
+    logger.info(
+        "Adset budget snapshot validation: PASS"
+    )
+
+
+# ============================================================
 # POST-LOAD DUPLICATE VALIDATION
 # ============================================================
 
@@ -1958,9 +2225,7 @@ def validate_production_duplicates():
             HAVING COUNT(*) > 1
         )
 
-
         UNION ALL
-
 
         SELECT
             COUNT(*) AS duplicate_groups
@@ -1979,9 +2244,7 @@ def validate_production_duplicates():
             HAVING COUNT(*) > 1
         )
 
-
         UNION ALL
-
 
         SELECT
             COUNT(*) AS duplicate_groups
@@ -2000,9 +2263,7 @@ def validate_production_duplicates():
             HAVING COUNT(*) > 1
         )
 
-
         UNION ALL
-
 
         SELECT
             COUNT(*) AS duplicate_groups
@@ -2043,7 +2304,7 @@ def validate_production_duplicates():
 
         raise RuntimeError(
             "Production duplicate "
-            f"validation failed: "
+            "validation failed: "
             f"{duplicate_groups} "
             "duplicate groups."
         )
@@ -2076,33 +2337,24 @@ def validate_production_relationships():
 
     FROM `{INSIGHTS_TABLE}` AS i
 
-
     LEFT JOIN `{CAMPAIGN_TABLE}` AS c
-
         ON
             i.ad_account_id =
                 c.ad_account_id
-
             AND i.campaign_id =
                 c.campaign_id
 
-
     LEFT JOIN `{ADSET_TABLE}` AS s
-
         ON
             i.ad_account_id =
                 s.ad_account_id
-
             AND i.adset_id =
                 s.adset_id
 
-
     LEFT JOIN `{AD_TABLE}` AS a
-
         ON
             i.ad_account_id =
                 a.ad_account_id
-
             AND i.ad_id =
                 a.ad_id
     """
@@ -2553,7 +2805,7 @@ def main():
     )
 
     # --------------------------------------------------------
-    # MERGE
+    # PRODUCTION MERGES
     # --------------------------------------------------------
 
     merge_campaigns()
@@ -2564,6 +2816,14 @@ def main():
     logger.info(
         "All production MERGEs completed."
     )
+
+    # --------------------------------------------------------
+    # DAILY BUDGET SNAPSHOT
+    # --------------------------------------------------------
+
+    merge_adset_budget_snapshot()
+
+    validate_adset_budget_snapshot()
 
     # --------------------------------------------------------
     # POST-LOAD VALIDATION
