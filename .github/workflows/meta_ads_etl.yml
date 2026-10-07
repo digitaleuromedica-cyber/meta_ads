@@ -2,10 +2,9 @@ name: Meta Ads to BigQuery ETL
 
 on:
   schedule:
-    # Berjalan setiap hari pukul 03:00 WIB (20:00 UTC)
+    # Every day 03:00 WIB = 20:00 UTC previous day
     - cron: '0 20 * * *'
 
-  # Tetap tersedia untuk manual testing / rerun
   workflow_dispatch:
 
 jobs:
@@ -13,55 +12,32 @@ jobs:
     runs-on: ubuntu-24.04
 
     env:
-      # Secrets
-      META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+      META_ACCESS_TOKEN_ESC_ESL: ${{ secrets.META_ACCESS_TOKEN_ESC_ESL }}
+      META_ACCESS_TOKEN_EHL_SKIN_SLIM: ${{ secrets.META_ACCESS_TOKEN_EHL_SKIN_SLIM }}
 
-      # ETL configuration
       GCP_PROJECT_ID: euromedica-495509
       BQ_DATASET_ID: raw
       META_API_VERSION: v20.0
       INSIGHT_LOOKBACK_DAYS: "7"
 
     steps:
-      # ======================================================
-      # 1. CHECKOUT REPOSITORY
-      # ======================================================
-
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v7
 
-      # ======================================================
-      # 2. SETUP PYTHON
-      # ======================================================
-
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
-      # ======================================================
-      # 3. INSTALL DEPENDENCIES
-      # ======================================================
-
-      - name: Install Dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # ======================================================
-      # 4. AUTHENTICATE GOOGLE CLOUD
-      # ======================================================
-
       - name: Authenticate to Google Cloud
-        id: auth
         uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
 
-      # ======================================================
-      # 5. RUN META ADS ETL
-      # ======================================================
-
       - name: Run Meta Ads ETL
-        run: |
-          python src/meta_ads_etl.py
+        run: python src/meta_ads_etl.py
