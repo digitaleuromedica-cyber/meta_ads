@@ -1,8 +1,6 @@
-"""
-Meta Ads -> BigQuery Production ETL
 
-Sources:
-- Meta Marketing API
+"""
+Meta Marketing API -> BigQuery Production ETL
 
 Businesses:
 - ESC
@@ -10,16 +8,6 @@ Businesses:
 - EHL
 - SKIN+
 - SLIM+
-
-Token routing:
-- META_ACCESS_TOKEN_ESC_ESL
-    - ESC
-    - ESL
-
-- META_ACCESS_TOKEN_EHL_SKIN_SLIM
-    - EHL
-    - SKIN+
-    - SLIM+
 
 Destination tables:
 - raw.meta_campaigns
@@ -29,14 +17,13 @@ Destination tables:
 - raw.meta_ads_historical_budget
 
 Strategy:
-- Campaigns: MERGE
-- Adsets: MERGE
-- Ads: MERGE
+- Master tables: MERGE
 - Insights: rolling lookback + MERGE
-- Adset budgets: daily snapshot + MERGE
-- Historical master rows are preserved.
-- Historical insights are preserved.
-- Final production tables are never truncated.
+- Budgets: daily snapshot + MERGE
+- Historical records are preserved
+- Production tables are never truncated
+- Missing ads are checked against historical BigQuery
+  and recovered from Meta API when possible
 """
 
 import json
@@ -56,258 +43,173 @@ from google.cloud import bigquery
 
 
 # ============================================================
-# LOGGING
+# 1. CONFIGURATION
 # ============================================================
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
 logger = logging.getLogger("meta_ads_etl")
 
-
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
 PROJECT_ID = os.getenv(
     "GCP_PROJECT_ID",
-    "euromedica-495509",
+    "euromedica-495509"
 )
 
 DATASET_ID = os.getenv(
     "BQ_DATASET_ID",
-    "raw",
+    "raw"
 )
 
 META_API_VERSION = os.getenv(
     "META_API_VERSION",
-    "v20.0",
-)
-
-META_ACCESS_TOKEN_ESC_ESL = os.getenv(
-    "META_ACCESS_TOKEN_ESC_ESL"
-)
-
-META_ACCESS_TOKEN_EHL_SKIN_SLIM = os.getenv(
-    "META_ACCESS_TOKEN_EHL_SKIN_SLIM"
+    "v20.0"
 )
 
 INSIGHT_LOOKBACK_DAYS = int(
-    os.getenv(
-        "INSIGHT_LOOKBACK_DAYS",
-        "7",
-    )
+    os.getenv("INSIGHT_LOOKBACK_DAYS", "7")
 )
-
-
-# ============================================================
-# META ACCOUNTS
-# ============================================================
-
-ACCOUNT_MAP = {
-    "ESC": {
-        "account_id": "1628780491558772",
-        "token_group": "ESC_ESL",
-    },
-    "ESL": {
-        "account_id": "920425547333015",
-        "token_group": "ESC_ESL",
-    },
-    "EHL": {
-        "account_id": "2157422891666239",
-        "token_group": "EHL_SKIN_SLIM",
-    },
-    "SKIN+": {
-        "account_id": "442218880261676",
-        "token_group": "EHL_SKIN_SLIM",
-    },
-    "SLIM+": {
-        "account_id": "1351762923408868",
-        "token_group": "EHL_SKIN_SLIM",
-    },
-}
-
-
-# ============================================================
-# TABLES
-# ============================================================
-
-CAMPAIGN_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}.meta_campaigns"
-)
-
-ADSET_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}.meta_adsets"
-)
-
-AD_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}.meta_ads"
-)
-
-INSIGHTS_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}.meta_ads_insights_daily"
-)
-
-ADSET_BUDGET_SNAPSHOT_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}.meta_ads_historical_budget"
-)
-
-STAGING_CAMPAIGN_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}._staging_meta_campaigns"
-)
-
-STAGING_ADSET_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}._staging_meta_adsets"
-)
-
-STAGING_AD_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}._staging_meta_ads"
-)
-
-STAGING_INSIGHTS_TABLE = (
-    f"{PROJECT_ID}.{DATASET_ID}._staging_meta_ads_insights_daily"
-)
-
-
-# ============================================================
-# META
-# ============================================================
 
 META_BASE_URL = (
     f"https://graph.facebook.com/{META_API_VERSION}"
 )
 
 LEAD_ACTION_TYPE = (
-    "onsite_conversion."
-    "messaging_conversation_started_7d"
+    "onsite_conversion.messaging_conversation_started_7d"
 )
 
 RETRYABLE_META_CODES = {
-    1,
-    2,
-    4,
-    17,
-    32,
-    613,
+    1, 2, 4, 17, 32, 613
+}
+
+TOKENS = {
+    "ESC_ESL": os.getenv("META_ACCESS_TOKEN_ESC_ESL"),
+    "EHL_SKIN_SLIM": os.getenv(
+        "META_ACCESS_TOKEN_EHL_SKIN_SLIM"
+    )
+}
+
+ACCOUNT_MAP = {
+    "ESC": {
+        "account_id": "1628780491558772",
+        "token_group": "ESC_ESL"
+    },
+    "ESL": {
+        "account_id": "920425547333015",
+        "token_group": "ESC_ESL"
+    },
+    "EHL": {
+        "account_id": "2157422891666239",
+        "token_group": "EHL_SKIN_SLIM"
+    },
+    "SKIN+": {
+        "account_id": "442218880261676",
+        "token_group": "EHL_SKIN_SLIM"
+    },
+    "SLIM+": {
+        "account_id": "1351762923408868",
+        "token_group": "EHL_SKIN_SLIM"
+    }
 }
 
 
 # ============================================================
-# RUN INFORMATION
+# 2. BIGQUERY TABLES
 # ============================================================
 
-RUN_TIMESTAMP = datetime.now(
-    timezone.utc
+PREFIX = f"{PROJECT_ID}.{DATASET_ID}"
+
+CAMPAIGN_TABLE = f"{PREFIX}.meta_campaigns"
+ADSET_TABLE = f"{PREFIX}.meta_adsets"
+AD_TABLE = f"{PREFIX}.meta_ads"
+
+INSIGHTS_TABLE = (
+    f"{PREFIX}.meta_ads_insights_daily"
 )
 
-TODAY_UTC = RUN_TIMESTAMP.date()
+BUDGET_TABLE = (
+    f"{PREFIX}.meta_ads_historical_budget"
+)
+
+STAGING_CAMPAIGN_TABLE = (
+    f"{PREFIX}._staging_meta_campaigns"
+)
+
+STAGING_ADSET_TABLE = (
+    f"{PREFIX}._staging_meta_adsets"
+)
+
+STAGING_AD_TABLE = (
+    f"{PREFIX}._staging_meta_ads"
+)
+
+STAGING_INSIGHTS_TABLE = (
+    f"{PREFIX}._staging_meta_ads_insights_daily"
+)
+
+
+# ============================================================
+# 3. RUN INFORMATION
+# ============================================================
+
+RUN_TIMESTAMP = datetime.now(timezone.utc)
 
 INSIGHT_END_DATE = (
-    TODAY_UTC
+    RUN_TIMESTAMP.date()
     - timedelta(days=1)
 )
 
 INSIGHT_START_DATE = (
     INSIGHT_END_DATE
-    - timedelta(
-        days=INSIGHT_LOOKBACK_DAYS - 1
-    )
+    - timedelta(days=INSIGHT_LOOKBACK_DAYS - 1)
 )
 
-
-# ============================================================
-# BIGQUERY CLIENT
-# ============================================================
-
-client = bigquery.Client(
-    project=PROJECT_ID
-)
+client = bigquery.Client(project=PROJECT_ID)
 
 
 # ============================================================
-# ENVIRONMENT VALIDATION
+# 4. ENVIRONMENT VALIDATION
 # ============================================================
 
 def validate_environment():
 
-    if not META_ACCESS_TOKEN_ESC_ESL:
-        raise RuntimeError(
-            "META_ACCESS_TOKEN_ESC_ESL environment "
-            "variable is not configured."
-        )
+    for name, token in TOKENS.items():
 
-    if not META_ACCESS_TOKEN_EHL_SKIN_SLIM:
-        raise RuntimeError(
-            "META_ACCESS_TOKEN_EHL_SKIN_SLIM environment "
-            "variable is not configured."
-        )
+        if not token:
+            raise RuntimeError(
+                f"Meta access token not configured: {name}"
+            )
 
     if INSIGHT_LOOKBACK_DAYS < 1:
         raise RuntimeError(
-            "INSIGHT_LOOKBACK_DAYS must be >= 1."
+            "INSIGHT_LOOKBACK_DAYS must be >= 1"
         )
 
-    account_ids = [
+    ids = [
         config["account_id"]
         for config in ACCOUNT_MAP.values()
     ]
 
-    if len(account_ids) != len(set(account_ids)):
+    if len(ids) != len(set(ids)):
         raise RuntimeError(
-            "Duplicate Meta Ad Account ID "
-            "found in ACCOUNT_MAP."
+            "Duplicate ad account IDs in ACCOUNT_MAP"
         )
 
-    logger.info(
-        "Environment validation: PASS"
-    )
-
-    logger.info(
-        "Configured Meta accounts: %s",
-        ", ".join(ACCOUNT_MAP.keys()),
-    )
+    logger.info("Environment validation: PASS")
 
 
 # ============================================================
-# TOKEN ROUTING
+# 5. HELPER FUNCTIONS
 # ============================================================
-
-def get_access_token(token_group):
-
-    if token_group == "ESC_ESL":
-        return META_ACCESS_TOKEN_ESC_ESL
-
-    if token_group == "EHL_SKIN_SLIM":
-        return META_ACCESS_TOKEN_EHL_SKIN_SLIM
-
-    raise RuntimeError(
-        f"Unknown Meta token group: {token_group}"
-    )
-
-
-# ============================================================
-# HELPERS
-# ============================================================
-
-def safe_string(value):
-
-    if value is None:
-        return None
-
-    return str(value)
-
 
 def safe_int(value):
 
     try:
         return int(value)
 
-    except (
-        TypeError,
-        ValueError,
-    ):
+    except (ValueError, TypeError):
         return 0
 
 
@@ -316,10 +218,7 @@ def safe_float(value):
     try:
         return float(value)
 
-    except (
-        TypeError,
-        ValueError,
-    ):
+    except (ValueError, TypeError):
         return 0.0
 
 
@@ -328,97 +227,60 @@ def to_decimal(value):
     if value is None or pd.isna(value):
         return Decimal("0")
 
-    return (
-        Decimal(str(value))
-        .quantize(
-            Decimal("0.000001"),
-            rounding=ROUND_HALF_UP,
-        )
+    return Decimal(str(value)).quantize(
+        Decimal("0.000001"),
+        rounding=ROUND_HALF_UP
     )
 
 
 def to_nullable_decimal(value):
 
-    if value is None or pd.isna(value):
+    if (
+        value is None
+        or pd.isna(value)
+        or str(value).strip() == ""
+    ):
         return None
 
-    text = str(value).strip()
+    return to_decimal(value)
 
-    if text == "":
-        return None
 
-    return (
-        Decimal(text)
-        .quantize(
-            Decimal("0.000001"),
-            rounding=ROUND_HALF_UP,
-        )
+def get_action_value(actions, action_type):
+
+    total = sum(
+        safe_float(action.get("value", 0))
+        for action in (actions or [])
+        if action.get("action_type") == action_type
     )
 
-
-def get_action_value(
-    actions,
-    action_type,
-):
-
-    if not actions:
-        return 0
-
-    total = 0.0
-
-    for action in actions:
-
-        if (
-            action.get("action_type")
-            == action_type
-        ):
-            total += safe_float(
-                action.get(
-                    "value",
-                    0,
-                )
-            )
-
-    return int(
-        round(total)
-    )
+    return int(round(total))
 
 
 # ============================================================
-# META API
+# 6. META API REQUEST
 # ============================================================
 
 def meta_get(
     url,
     access_token,
     params=None,
-    max_retries=8,
+    max_retries=8
 ):
 
-    request_params = (
-        dict(params)
-        if params
-        else {}
-    )
+    request_params = dict(params or {})
 
-    # Meta paging.next may already contain the token.
-    # Only inject the correct account token when needed.
+    # paging.next may already contain access_token
     if "access_token=" not in url:
-        request_params["access_token"] = (
-            access_token
-        )
+        request_params["access_token"] = access_token
 
-    for attempt in range(
-        1,
-        max_retries + 1,
-    ):
+    for attempt in range(1, max_retries + 1):
 
         try:
 
             response = requests.get(
                 url,
                 params=request_params,
-                timeout=90,
+                timeout=90
             )
 
             try:
@@ -429,16 +291,14 @@ def meta_get(
 
             if response.ok:
 
-                if (
-                    isinstance(payload, dict)
-                    and "error" in payload
-                ):
-                    error = payload["error"]
-
+                if not isinstance(payload, dict):
                     raise RuntimeError(
-                        "Meta API returned an error "
-                        "inside successful HTTP response: "
-                        f"{error}"
+                        "Meta API returned invalid JSON structure"
+                    )
+
+                if "error" in payload:
+                    raise RuntimeError(
+                        f"Meta API error: {payload['error']}"
                     )
 
                 return payload
@@ -449,561 +309,293 @@ def meta_get(
                 else {}
             )
 
-            error_code = error.get("code")
+            code = error.get("code")
 
-            error_subcode = error.get(
-                "error_subcode"
-            )
-
-            error_message = error.get(
+            message = error.get(
                 "message",
-                response.text[:500],
+                response.text[:500]
             )
 
-            error_text = (
-                "Meta API error | "
+            detail = (
                 f"HTTP={response.status_code} | "
-                f"code={error_code} | "
-                f"subcode={error_subcode} | "
-                f"message={error_message}"
+                f"code={code} | "
+                f"subcode={error.get('error_subcode')} | "
+                f"message={message}"
             )
 
             retryable = (
                 response.status_code == 429
                 or response.status_code >= 500
-                or error_code
-                in RETRYABLE_META_CODES
+                or code in RETRYABLE_META_CODES
             )
 
-            if not retryable:
+            if not retryable or attempt == max_retries:
                 raise RuntimeError(
-                    error_text
+                    f"Meta API request failed: {detail}"
                 )
-
-            if attempt >= max_retries:
-                raise RuntimeError(
-                    "Meta API request failed after "
-                    f"{max_retries} attempts | "
-                    f"{error_text}"
-                )
-
-            wait_seconds = (
-                min(
-                    2 ** attempt,
-                    60,
-                )
-                + random.uniform(
-                    0,
-                    1,
-                )
-            )
-
-            logger.warning(
-                "Retryable Meta API error "
-                "(attempt %s/%s): %s. "
-                "Retrying in %.2f seconds.",
-                attempt,
-                max_retries,
-                error_text,
-                wait_seconds,
-            )
-
-            time.sleep(
-                wait_seconds
-            )
 
         except (
             requests.ConnectionError,
-            requests.Timeout,
+            requests.Timeout
         ) as exc:
 
-            if attempt >= max_retries:
+            if attempt == max_retries:
                 raise RuntimeError(
-                    "Meta API network request failed "
-                    f"after {max_retries} attempts: "
-                    f"{exc}"
+                    f"Meta API network failure: {exc}"
                 ) from exc
 
-            wait_seconds = (
-                min(
-                    2 ** attempt,
-                    60,
-                )
-                + random.uniform(
-                    0,
-                    1,
-                )
-            )
+            detail = str(exc)
 
-            logger.warning(
-                "Meta network error "
-                "(attempt %s/%s): %s. "
-                "Retrying in %.2f seconds.",
-                attempt,
-                max_retries,
-                exc,
-                wait_seconds,
-            )
+        wait = (
+            min(2 ** attempt, 60)
+            + random.uniform(0, 1)
+        )
 
-            time.sleep(
-                wait_seconds
-            )
+        logger.warning(
+            "Retrying Meta API (%s/%s) "
+            "after %.1fs: %s",
+            attempt,
+            max_retries,
+            wait,
+            detail
+        )
+
+        time.sleep(wait)
 
     raise RuntimeError(
-        "Unexpected Meta API failure."
+        "Unexpected Meta API failure"
     )
 
+
+# ============================================================
+# 7. PAGINATION
+# ============================================================
 
 def fetch_paginated(
     url,
     access_token,
-    params=None,
+    params=None
 ):
 
     output = []
     page = 1
 
-    response = meta_get(
-        url=url,
-        access_token=access_token,
-        params=params,
+    payload = meta_get(
+        url,
+        access_token,
+        params
     )
 
     while True:
 
-        data = response.get(
-            "data",
-            [],
-        )
+        data = payload.get("data", [])
 
-        output.extend(
-            data
-        )
+        if not isinstance(data, list):
+            raise RuntimeError(
+                "Meta API returned invalid data list "
+                f"on page {page}"
+            )
+
+        output.extend(data)
 
         logger.info(
             "Page %s: %s rows",
             page,
-            len(data),
+            len(data)
         )
 
         next_url = (
-            response
-            .get("paging", {})
-            .get("next")
-        )
+            payload.get("paging") or {}
+        ).get("next")
 
         if not next_url:
-            break
+            return output
 
-        response = meta_get(
-            url=next_url,
-            access_token=access_token,
+        payload = meta_get(
+            next_url,
+            access_token
         )
 
         page += 1
 
-    return output
-
 
 # ============================================================
-# CAMPAIGNS
+# 8. MASTER DATA EXTRACTION
 # ============================================================
 
-def extract_campaigns(
+MASTER_FIELDS = {
+    "campaigns": [
+        "id",
+        "name",
+        "status",
+        "effective_status",
+        "created_time",
+        "updated_time"
+    ],
+    "adsets": [
+        "id",
+        "name",
+        "campaign_id",
+        "status",
+        "effective_status",
+        "created_time",
+        "updated_time",
+        "start_time",
+        "end_time",
+        "daily_budget",
+        "lifetime_budget",
+        "budget_remaining"
+    ],
+    "ads": [
+        "id",
+        "name",
+        "campaign_id",
+        "adset_id",
+        "status",
+        "effective_status",
+        "created_time",
+        "updated_time"
+    ]
+}
+
+
+def extract_master(
+    kind,
     business,
-    ad_account_id,
-    access_token,
+    account_id,
+    token
 ):
 
     logger.info(
-        "Extracting campaigns - %s",
-        business,
+        "Extracting %s - %s",
+        kind,
+        business
     )
-
-    url = (
-        f"{META_BASE_URL}/"
-        f"act_{ad_account_id}/campaigns"
-    )
-
-    params = {
-        "fields": ",".join([
-            "id",
-            "name",
-            "status",
-            "effective_status",
-            "created_time",
-            "updated_time",
-        ]),
-        "limit": 500,
-    }
 
     rows = fetch_paginated(
-        url=url,
-        access_token=access_token,
-        params=params,
+        f"{META_BASE_URL}/act_{account_id}/{kind}",
+        token,
+        {
+            "fields": ",".join(MASTER_FIELDS[kind]),
+            "limit": 500
+        }
     )
 
     output = []
+
+    id_column = {
+        "campaigns": "campaign_id",
+        "adsets": "adset_id",
+        "ads": "ad_id"
+    }[kind]
+
+    name_column = {
+        "campaigns": "campaign_name",
+        "adsets": "adset_name",
+        "ads": "ad_name"
+    }[kind]
 
     for row in rows:
 
         if not row.get("id"):
             continue
 
-        output.append({
-            "ad_account_id":
-                safe_string(
-                    ad_account_id
-                ),
+        item = {
+            "ad_account_id": str(account_id),
+            "business": business,
+            id_column: str(row["id"]),
+            name_column: row.get("name"),
+            "status": row.get("status"),
+            "effective_status": row.get(
+                "effective_status"
+            ),
+            "created_time": row.get("created_time"),
+            "updated_time": row.get("updated_time"),
+            "etl_loaded_at": RUN_TIMESTAMP
+        }
 
-            "business":
-                business,
+        if kind in ("adsets", "ads"):
 
-            "campaign_id":
-                safe_string(
-                    row.get("id")
-                ),
+            item["campaign_id"] = (
+                str(row["campaign_id"])
+                if row.get("campaign_id") is not None
+                else None
+            )
 
-            "campaign_name":
-                row.get("name"),
+        if kind == "ads":
 
-            "status":
-                row.get("status"),
+            item["adset_id"] = (
+                str(row["adset_id"])
+                if row.get("adset_id") is not None
+                else None
+            )
 
-            "effective_status":
-                row.get(
-                    "effective_status"
-                ),
+        if kind == "adsets":
 
-            "created_time":
-                row.get(
-                    "created_time"
-                ),
+            for col in (
+                "start_time",
+                "end_time",
+                "daily_budget",
+                "lifetime_budget",
+                "budget_remaining"
+            ):
+                item[col] = row.get(col)
 
-            "updated_time":
-                row.get(
-                    "updated_time"
-                ),
-
-            "etl_loaded_at":
-                RUN_TIMESTAMP,
-        })
+        output.append(item)
 
     logger.info(
-        "%s campaigns extracted: %s",
+        "%s %s extracted: %s",
         business,
-        len(output),
+        kind,
+        len(output)
     )
 
     return output
 
 
 # ============================================================
-# ADSETS
-# ============================================================
-
-def extract_adsets(
-    business,
-    ad_account_id,
-    access_token,
-):
-
-    logger.info(
-        "Extracting adsets - %s",
-        business,
-    )
-
-    url = (
-        f"{META_BASE_URL}/"
-        f"act_{ad_account_id}/adsets"
-    )
-
-    params = {
-        "fields": ",".join([
-            "id",
-            "name",
-            "campaign_id",
-            "status",
-            "effective_status",
-            "created_time",
-            "updated_time",
-            "start_time",
-            "end_time",
-            "daily_budget",
-            "lifetime_budget",
-            "budget_remaining",
-        ]),
-        "limit": 500,
-    }
-
-    rows = fetch_paginated(
-        url=url,
-        access_token=access_token,
-        params=params,
-    )
-
-    output = []
-
-    for row in rows:
-
-        if not row.get("id"):
-            continue
-
-        output.append({
-            "ad_account_id":
-                safe_string(
-                    ad_account_id
-                ),
-
-            "business":
-                business,
-
-            "campaign_id":
-                safe_string(
-                    row.get(
-                        "campaign_id"
-                    )
-                ),
-
-            "adset_id":
-                safe_string(
-                    row.get("id")
-                ),
-
-            "adset_name":
-                row.get("name"),
-
-            "status":
-                row.get("status"),
-
-            "effective_status":
-                row.get(
-                    "effective_status"
-                ),
-
-            "created_time":
-                row.get(
-                    "created_time"
-                ),
-
-            "updated_time":
-                row.get(
-                    "updated_time"
-                ),
-
-            "start_time":
-                row.get(
-                    "start_time"
-                ),
-
-            "end_time":
-                row.get(
-                    "end_time"
-                ),
-
-            "daily_budget":
-                row.get(
-                    "daily_budget"
-                ),
-
-            "lifetime_budget":
-                row.get(
-                    "lifetime_budget"
-                ),
-
-            "budget_remaining":
-                row.get(
-                    "budget_remaining"
-                ),
-
-            "etl_loaded_at":
-                RUN_TIMESTAMP,
-        })
-
-    logger.info(
-        "%s adsets extracted: %s",
-        business,
-        len(output),
-    )
-
-    return output
-
-
-# ============================================================
-# ADS
-# ============================================================
-
-def extract_ads(
-    business,
-    ad_account_id,
-    access_token,
-):
-
-    logger.info(
-        "Extracting ads - %s",
-        business,
-    )
-
-    url = (
-        f"{META_BASE_URL}/"
-        f"act_{ad_account_id}/ads"
-    )
-
-    params = {
-        "fields": ",".join([
-            "id",
-            "name",
-            "campaign_id",
-            "adset_id",
-            "status",
-            "effective_status",
-            "created_time",
-            "updated_time",
-        ]),
-        "limit": 500,
-    }
-
-    rows = fetch_paginated(
-        url=url,
-        access_token=access_token,
-        params=params,
-    )
-
-    output = []
-
-    for row in rows:
-
-        if not row.get("id"):
-            continue
-
-        output.append({
-            "ad_account_id":
-                safe_string(
-                    ad_account_id
-                ),
-
-            "business":
-                business,
-
-            "campaign_id":
-                safe_string(
-                    row.get(
-                        "campaign_id"
-                    )
-                ),
-
-            "adset_id":
-                safe_string(
-                    row.get(
-                        "adset_id"
-                    )
-                ),
-
-            "ad_id":
-                safe_string(
-                    row.get("id")
-                ),
-
-            "ad_name":
-                row.get("name"),
-
-            "status":
-                row.get("status"),
-
-            "effective_status":
-                row.get(
-                    "effective_status"
-                ),
-
-            "created_time":
-                row.get(
-                    "created_time"
-                ),
-
-            "updated_time":
-                row.get(
-                    "updated_time"
-                ),
-
-            "etl_loaded_at":
-                RUN_TIMESTAMP,
-        })
-
-    logger.info(
-        "%s ads extracted: %s",
-        business,
-        len(output),
-    )
-
-    return output
-
-
-# ============================================================
-# INSIGHTS
+# 9. INSIGHTS EXTRACTION
 # ============================================================
 
 def extract_insights(
     business,
-    ad_account_id,
-    access_token,
+    account_id,
+    token
 ):
 
     logger.info(
         "Extracting insights - %s (%s -> %s)",
         business,
         INSIGHT_START_DATE,
-        INSIGHT_END_DATE,
+        INSIGHT_END_DATE
     )
 
-    url = (
-        f"{META_BASE_URL}/"
-        f"act_{ad_account_id}/insights"
-    )
-
-    time_range = json.dumps({
-        "since":
-            str(
-                INSIGHT_START_DATE
-            ),
-
-        "until":
-            str(
-                INSIGHT_END_DATE
-            ),
-    })
-
-    params = {
-        "level":
-            "ad",
-
-        "fields":
-            ",".join([
-                "account_id",
-                "campaign_id",
-                "adset_id",
-                "ad_id",
-                "impressions",
-                "reach",
-                "clicks",
-                "spend",
-                "actions",
-                "date_start",
-            ]),
-
-        "time_range":
-            time_range,
-
-        "time_increment":
-            1,
-
-        "limit":
-            500,
-    }
+    fields = [
+        "account_id",
+        "campaign_id",
+        "adset_id",
+        "ad_id",
+        "impressions",
+        "reach",
+        "clicks",
+        "spend",
+        "actions",
+        "date_start"
+    ]
 
     rows = fetch_paginated(
-        url=url,
-        access_token=access_token,
-        params=params,
+        f"{META_BASE_URL}/act_{account_id}/insights",
+        token,
+        {
+            "level": "ad",
+            "fields": ",".join(fields),
+            "time_range": json.dumps({
+                "since": str(INSIGHT_START_DATE),
+                "until": str(INSIGHT_END_DATE)
+            }),
+            "time_increment": 1,
+            "limit": 500
+        }
     )
 
     output = []
@@ -1014,992 +606,988 @@ def extract_insights(
             continue
 
         output.append({
-            "date":
-                row.get(
-                    "date_start"
-                ),
+            "date": row.get("date_start"),
+            "ad_account_id": str(
+                row.get("account_id", account_id)
+            ),
+            "business": business,
 
-            "ad_account_id":
-                safe_string(
-                    row.get(
-                        "account_id",
-                        ad_account_id,
-                    )
-                ),
+            "campaign_id": (
+                str(row.get("campaign_id"))
+                if row.get("campaign_id") is not None
+                else None
+            ),
 
-            "business":
-                business,
+            "adset_id": (
+                str(row.get("adset_id"))
+                if row.get("adset_id") is not None
+                else None
+            ),
 
-            "campaign_id":
-                safe_string(
-                    row.get(
-                        "campaign_id"
-                    )
-                ),
+            "ad_id": str(row["ad_id"]),
 
-            "adset_id":
-                safe_string(
-                    row.get(
-                        "adset_id"
-                    )
-                ),
+            "spend": safe_float(
+                row.get("spend", 0)
+            ),
 
-            "ad_id":
-                safe_string(
-                    row.get(
-                        "ad_id"
-                    )
-                ),
+            "impressions": safe_int(
+                row.get("impressions", 0)
+            ),
 
-            "spend":
-                safe_float(
-                    row.get(
-                        "spend",
-                        0,
-                    )
-                ),
+            "reach": safe_int(
+                row.get("reach", 0)
+            ),
 
-            "impressions":
-                safe_int(
-                    row.get(
-                        "impressions",
-                        0,
-                    )
-                ),
+            "clicks": safe_int(
+                row.get("clicks", 0)
+            ),
 
-            "reach":
-                safe_int(
-                    row.get(
-                        "reach",
-                        0,
-                    )
-                ),
+            "leads": get_action_value(
+                row.get("actions", []),
+                LEAD_ACTION_TYPE
+            ),
 
-            "clicks":
-                safe_int(
-                    row.get(
-                        "clicks",
-                        0,
-                    )
-                ),
-
-            "leads":
-                get_action_value(
-                    row.get(
-                        "actions",
-                        [],
-                    ),
-                    LEAD_ACTION_TYPE,
-                ),
-
-            "created_at":
-                RUN_TIMESTAMP,
-
-            "updated_at":
-                RUN_TIMESTAMP,
+            "created_at": RUN_TIMESTAMP,
+            "updated_at": RUN_TIMESTAMP
         })
 
     logger.info(
         "%s insights extracted: %s",
         business,
-        len(output),
+        len(output)
     )
 
     return output
 
 
 # ============================================================
-# NORMALIZATION
+# 10. EXTRACT ALL ACCOUNTS
 # ============================================================
 
-def normalize_master_dataframe(
-    dataframe,
-):
+def extract_all():
 
-    for column in [
-        "created_time",
-        "updated_time",
-        "etl_loaded_at",
-    ]:
+    data = {
+        "campaigns": [],
+        "adsets": [],
+        "ads": [],
+        "insights": []
+    }
 
-        dataframe[column] = (
-            pd.to_datetime(
-                dataframe[column],
-                utc=True,
-                errors="coerce",
+    for business, config in ACCOUNT_MAP.items():
+
+        account_id = config["account_id"]
+
+        token = TOKENS[
+            config["token_group"]
+        ]
+
+        logger.info(
+            "ACCOUNT START | business=%s | account_id=%s",
+            business,
+            account_id
+        )
+
+        for kind in (
+            "campaigns",
+            "adsets",
+            "ads"
+        ):
+
+            data[kind].extend(
+                extract_master(
+                    kind,
+                    business,
+                    account_id,
+                    token
+                )
+            )
+
+        data["insights"].extend(
+            extract_insights(
+                business,
+                account_id,
+                token
             )
         )
 
-    return dataframe
+        logger.info(
+            "ACCOUNT COMPLETE | %s",
+            business
+        )
+
+    return tuple(
+        pd.DataFrame(data[k])
+        for k in (
+            "campaigns",
+            "adsets",
+            "ads",
+            "insights"
+        )
+    )
 
 
-def normalize_adset_dataframe(
-    dataframe,
-):
+# ============================================================
+# 11. NORMALIZATION
+# ============================================================
 
-    for column in [
+def normalize_master(df):
+
+    for col in (
+        "created_time",
+        "updated_time",
+        "etl_loaded_at"
+    ):
+
+        df[col] = pd.to_datetime(
+            df[col],
+            utc=True,
+            errors="coerce"
+        )
+
+    return df
+
+
+def normalize_adsets(df):
+
+    for col in (
         "created_time",
         "updated_time",
         "start_time",
         "end_time",
-        "etl_loaded_at",
-    ]:
+        "etl_loaded_at"
+    ):
 
-        dataframe[column] = (
-            pd.to_datetime(
-                dataframe[column],
-                utc=True,
-                errors="coerce",
-            )
+        df[col] = pd.to_datetime(
+            df[col],
+            utc=True,
+            errors="coerce"
         )
 
-    for column in [
+    for col in (
         "daily_budget",
         "lifetime_budget",
-        "budget_remaining",
-    ]:
+        "budget_remaining"
+    ):
 
-        dataframe[column] = (
-            dataframe[column]
-            .apply(
-                to_nullable_decimal
-            )
+        df[col] = df[col].apply(
+            to_nullable_decimal
         )
 
-    return dataframe
+    return df
 
 
-def normalize_insights_dataframe(
-    dataframe,
-):
+def normalize_insights(df):
 
-    dataframe["date"] = (
-        pd.to_datetime(
-            dataframe["date"],
-            errors="raise",
-        )
-        .dt.date
-    )
+    df["date"] = pd.to_datetime(
+        df["date"],
+        errors="raise"
+    ).dt.date
 
-    string_columns = [
+    for col in (
         "ad_account_id",
         "business",
         "campaign_id",
         "adset_id",
-        "ad_id",
-    ]
+        "ad_id"
+    ):
 
-    for column in string_columns:
+        df[col] = df[col].astype("string")
 
-        dataframe[column] = (
-            dataframe[column]
-            .astype("string")
-        )
-
-    integer_columns = [
+    for col in (
         "impressions",
         "reach",
         "clicks",
-        "leads",
-    ]
+        "leads"
+    ):
 
-    for column in integer_columns:
+        df[col] = pd.to_numeric(
+            df[col],
+            errors="raise"
+        ).astype("int64")
 
-        dataframe[column] = (
-            pd.to_numeric(
-                dataframe[column],
-                errors="raise",
-            )
-            .astype("int64")
-        )
-
-    # BigQuery NUMERIC must use Decimal.
-    dataframe["spend"] = (
-        dataframe["spend"]
-        .apply(
-            to_decimal
-        )
+    df["spend"] = df["spend"].apply(
+        to_decimal
     )
 
-    for column in [
+    for col in (
         "created_at",
-        "updated_at",
-    ]:
+        "updated_at"
+    ):
 
-        dataframe[column] = (
-            pd.to_datetime(
-                dataframe[column],
-                utc=True,
-                errors="raise",
-            )
+        df[col] = pd.to_datetime(
+            df[col],
+            utc=True,
+            errors="raise"
         )
 
-    return dataframe
+    return df
 
 
 # ============================================================
-# PRE-LOAD VALIDATION
+# 12. DATAFRAME VALIDATION
 # ============================================================
 
 def validate_dataframe(
     name,
-    dataframe,
-    key_columns,
+    df,
+    keys
 ):
 
-    if dataframe.empty:
-
+    if df.empty:
         raise RuntimeError(
-            f"{name} extraction returned zero rows."
+            f"{name} extraction returned zero rows"
         )
 
     duplicate_count = int(
-        dataframe
-        .duplicated(
-            subset=key_columns
-        )
-        .sum()
+        df.duplicated(
+            subset=keys
+        ).sum()
     )
 
     null_count = int(
-        dataframe[
-            key_columns
-        ]
-        .isna()
-        .any(axis=1)
-        .sum()
+        df[keys].isna().any(axis=1).sum()
     )
 
-    empty_count = 0
-
-    for column in key_columns:
-
-        if (
-            pd.api.types
-            .is_string_dtype(
-                dataframe[column]
-            )
-        ):
-
-            empty_count += int(
-                (
-                    dataframe[column]
-                    .fillna("")
-                    .astype(str)
-                    .str.strip()
-                    == ""
-                )
-                .sum()
-            )
+    empty_count = sum(
+        int(
+            df[k]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .eq("")
+            .sum()
+        )
+        for k in keys
+        if pd.api.types.is_string_dtype(df[k])
+    )
 
     logger.info(
-        "%s validation | "
-        "rows=%s | duplicates=%s | "
-        "null_keys=%s | empty_keys=%s",
+        "%s validation | rows=%s | "
+        "duplicates=%s | null_keys=%s | empty_keys=%s",
         name,
-        len(dataframe),
+        len(df),
         duplicate_count,
         null_count,
-        empty_count,
+        empty_count
     )
 
-    if duplicate_count > 0:
+    if (
+        duplicate_count
+        or null_count
+        or empty_count
+    ):
         raise RuntimeError(
-            f"{name}: duplicate keys detected."
+            f"{name}: invalid or duplicate primary keys"
         )
 
-    if null_count > 0:
-        raise RuntimeError(
-            f"{name}: NULL keys detected."
+
+# ============================================================
+# 13. CHECK HISTORICAL BIGQUERY KEYS
+# ============================================================
+
+def get_existing_production_keys(
+    table_id,
+    key_column,
+    candidates
+):
+    """
+    Check whether missing parent objects already exist
+    in the historical BigQuery master table.
+    """
+
+    if key_column not in {
+        "campaign_id",
+        "adset_id",
+        "ad_id"
+    }:
+        raise ValueError(
+            f"Unsupported key column: {key_column}"
         )
 
-    if empty_count > 0:
-        raise RuntimeError(
-            f"{name}: empty keys detected."
+    if candidates.empty:
+        return set()
+
+    accounts = sorted(
+        candidates["ad_account_id"]
+        .dropna()
+        .astype(str)
+        .unique()
+        .tolist()
+    )
+
+    ids = sorted(
+        candidates[key_column]
+        .dropna()
+        .astype(str)
+        .unique()
+        .tolist()
+    )
+
+    if not accounts or not ids:
+        return set()
+
+    query = f"""
+        SELECT DISTINCT
+            ad_account_id,
+            `{key_column}` AS object_id
+
+        FROM `{table_id}`
+
+        WHERE ad_account_id IN UNNEST(@accounts)
+          AND `{key_column}` IN UNNEST(@ids)
+    """
+
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ArrayQueryParameter(
+                "accounts",
+                "STRING",
+                accounts
+            ),
+            bigquery.ArrayQueryParameter(
+                "ids",
+                "STRING",
+                ids
+            )
+        ]
+    )
+
+    rows = client.query(
+        query,
+        job_config=job_config
+    ).result()
+
+    return {
+        (
+            str(row["ad_account_id"]),
+            str(row["object_id"])
+        )
+        for row in rows
+    }
+
+
+# ============================================================
+# 14. RECOVER MISSING ADS
+# ============================================================
+
+def recover_missing_ads(
+    ads,
+    insights
+):
+    """
+    Resolve insight ad IDs missing from current Meta /ads.
+
+    1. Check current extracted ads.
+    2. Check historical BigQuery ads.
+    3. Try direct Meta API lookup by ad_id.
+    4. Fail with detailed IDs if still unresolved.
+
+    Insight rows are never deleted.
+    """
+
+    keys = ads[
+        ["ad_account_id", "ad_id"]
+    ].drop_duplicates()
+
+    checked = insights.merge(
+        keys,
+        how="left",
+        on=["ad_account_id", "ad_id"],
+        indicator=True
+    )
+
+    missing = checked.loc[
+        checked["_merge"] == "left_only"
+    ].drop(columns="_merge")
+
+    if missing.empty:
+        return ads
+
+    unique_missing = missing.drop_duplicates(
+        subset=[
+            "ad_account_id",
+            "ad_id"
+        ]
+    )
+
+    historical = get_existing_production_keys(
+        AD_TABLE,
+        "ad_id",
+        unique_missing[
+            ["ad_account_id", "ad_id"]
+        ]
+    )
+
+    logger.warning(
+        "Insights missing current ads: "
+        "rows=%s | unique_ads=%s | in_history=%s",
+        len(missing),
+        len(unique_missing),
+        len(historical)
+    )
+
+    recovered = []
+    unresolved = []
+
+    for row in unique_missing.to_dict("records"):
+
+        account_id = str(
+            row["ad_account_id"]
         )
 
+        ad_id = str(
+            row["ad_id"]
+        )
+
+        business = row["business"]
+
+        # Already exists in historical BigQuery
+        if (account_id, ad_id) in historical:
+            continue
+
+        config = ACCOUNT_MAP.get(business)
+
+        if (
+            not config
+            or config["account_id"] != account_id
+        ):
+            raise RuntimeError(
+                "Unknown account for missing ad: "
+                f"{business}/{account_id}/{ad_id}"
+            )
+
+        # Try direct Meta API lookup
+        try:
+
+            detail = meta_get(
+                f"{META_BASE_URL}/{ad_id}",
+                TOKENS[config["token_group"]],
+                {
+                    "fields": ",".join([
+                        "id",
+                        "account_id",
+                        "name",
+                        "campaign_id",
+                        "adset_id",
+                        "status",
+                        "effective_status",
+                        "created_time",
+                        "updated_time"
+                    ])
+                }
+            )
+
+        except Exception as exc:
+
+            logger.warning(
+                "Cannot recover ad | "
+                "business=%s | account=%s | "
+                "ad_id=%s | %s",
+                business,
+                account_id,
+                ad_id,
+                exc
+            )
+
+            unresolved.append(
+                (business, account_id, ad_id)
+            )
+
+            continue
+
+        # Validate recovered object
+        if (
+            not isinstance(detail, dict)
+            or str(detail.get("id")) != ad_id
+        ):
+            raise RuntimeError(
+                "Meta returned incorrect ad detail: "
+                f"{ad_id}"
+            )
+
+        returned_account = detail.get(
+            "account_id"
+        )
+
+        if (
+            returned_account is not None
+            and str(returned_account) != account_id
+        ):
+            raise RuntimeError(
+                "Recovered ad belongs to another account: "
+                f"{ad_id}"
+            )
+
+        campaign_id = (
+            detail.get("campaign_id")
+            or row.get("campaign_id")
+        )
+
+        adset_id = (
+            detail.get("adset_id")
+            or row.get("adset_id")
+        )
+
+        # Validate campaign/adset relationships
+        for field, parent in (
+            ("campaign_id", campaign_id),
+            ("adset_id", adset_id)
+        ):
+
+            if (
+                parent is not None
+                and row.get(field) is not None
+                and str(parent) != str(row[field])
+            ):
+                raise RuntimeError(
+                    f"Conflicting {field} "
+                    f"for recovered ad {ad_id}"
+                )
+
+        if (
+            campaign_id is None
+            or adset_id is None
+        ):
+
+            unresolved.append(
+                (business, account_id, ad_id)
+            )
+
+            continue
+
+        recovered.append({
+            "ad_account_id": account_id,
+            "business": business,
+            "campaign_id": str(campaign_id),
+            "adset_id": str(adset_id),
+            "ad_id": ad_id,
+            "ad_name": detail.get("name"),
+            "status": detail.get("status"),
+            "effective_status": detail.get(
+                "effective_status"
+            ),
+            "created_time": detail.get(
+                "created_time"
+            ),
+            "updated_time": detail.get(
+                "updated_time"
+            ),
+            "etl_loaded_at": RUN_TIMESTAMP
+        })
+
+        logger.info(
+            "Recovered ad | business=%s | ad_id=%s",
+            business,
+            ad_id
+        )
+
+    # Fail safely if unresolved objects remain
+    if unresolved:
+
+        logger.error(
+            "Unresolved ads "
+            "(business, account, ad_id): %s",
+            unresolved
+        )
+
+        raise RuntimeError(
+            f"{len(unresolved)} ads missing from "
+            "current Meta, BigQuery and direct lookup"
+        )
+
+    # Add recovered ads to extracted DataFrame
+    if recovered:
+
+        recovered_df = normalize_master(
+            pd.DataFrame(recovered)
+        )
+
+        ads = pd.concat(
+            [ads, recovered_df],
+            ignore_index=True
+        )
+
+    logger.info(
+        "Ad reconciliation PASS | "
+        "recovered=%s | in_history=%s",
+        len(recovered),
+        len(historical)
+    )
+
+    return ads
+
+
+# ============================================================
+# 15. API RELATIONSHIP VALIDATION
+# ============================================================
 
 def validate_api_relationships(
     campaigns,
     adsets,
     ads,
-    insights,
+    insights
 ):
 
-    campaign_keys = (
-        campaigns[
+    checks = [
+        (
+            "adset->campaign",
+            adsets,
+            campaigns,
+            ["ad_account_id", "campaign_id"],
+            CAMPAIGN_TABLE,
+            "campaign_id"
+        ),
+        (
+            "ad->adset",
+            ads,
+            adsets,
+            ["ad_account_id", "adset_id"],
+            ADSET_TABLE,
+            "adset_id"
+        ),
+        (
+            "insight->ad",
+            insights,
+            ads,
+            ["ad_account_id", "ad_id"],
+            AD_TABLE,
+            "ad_id"
+        )
+    ]
+
+    total_unresolved = 0
+
+    for (
+        label,
+        children,
+        parents,
+        columns,
+        table_id,
+        key_column
+    ) in checks:
+
+        checked = children.merge(
+            parents[columns].drop_duplicates(),
+            how="left",
+            on=columns,
+            indicator=True
+        )
+
+        missing = checked.loc[
+            checked["_merge"] == "left_only"
+        ].drop(columns="_merge")
+
+        # Check historical BigQuery parent records
+        historical = get_existing_production_keys(
+            table_id,
+            key_column,
+            missing[columns]
+        )
+
+        unresolved = missing.loc[
             [
-                "ad_account_id",
-                "campaign_id",
+                (
+                    str(row["ad_account_id"]),
+                    str(row[key_column])
+                ) not in historical
+
+                for row in missing.to_dict("records")
             ]
         ]
-        .drop_duplicates()
-    )
 
-    adset_check = (
-        adsets.merge(
-            campaign_keys,
-            how="left",
-            on=[
-                "ad_account_id",
-                "campaign_id",
-            ],
-            indicator=True,
+        logger.info(
+            "API relationship %s | "
+            "missing_current=%s | "
+            "in_history=%s | unresolved=%s",
+            label,
+            len(missing),
+            len(missing) - len(unresolved),
+            len(unresolved)
         )
-    )
 
-    missing_adset_campaign = (
-        adset_check[
-            adset_check["_merge"]
-            == "left_only"
-        ]
-    )
+        if not unresolved.empty:
 
-    adset_keys = (
-        adsets[
-            [
-                "ad_account_id",
-                "adset_id",
-            ]
-        ]
-        .drop_duplicates()
-    )
+            total_unresolved += len(unresolved)
 
-    ad_check = (
-        ads.merge(
-            adset_keys,
-            how="left",
-            on=[
-                "ad_account_id",
-                "adset_id",
-            ],
-            indicator=True,
-        )
-    )
+            logger.error(
+                "Unresolved %s keys: %s",
+                label,
+                unresolved[columns]
+                .drop_duplicates()
+                .head(20)
+                .to_dict("records")
+            )
 
-    missing_ad_adset = (
-        ad_check[
-            ad_check["_merge"]
-            == "left_only"
-        ]
-    )
-
-    ad_keys = (
-        ads[
-            [
-                "ad_account_id",
-                "ad_id",
-            ]
-        ]
-        .drop_duplicates()
-    )
-
-    insight_check = (
-        insights.merge(
-            ad_keys,
-            how="left",
-            on=[
-                "ad_account_id",
-                "ad_id",
-            ],
-            indicator=True,
-        )
-    )
-
-    missing_insight_ad = (
-        insight_check[
-            insight_check["_merge"]
-            == "left_only"
-        ]
-    )
-
-    logger.info(
-        "API relationships | "
-        "adset->campaign=%s | "
-        "ad->adset=%s | "
-        "insight->ad=%s",
-        len(missing_adset_campaign),
-        len(missing_ad_adset),
-        len(missing_insight_ad),
-    )
-
-    if (
-        len(missing_adset_campaign) > 0
-        or len(missing_ad_adset) > 0
-        or len(missing_insight_ad) > 0
-    ):
+    if total_unresolved:
 
         raise RuntimeError(
-            "API relationship validation failed. "
-            "Current Meta edges do not contain all "
-            "objects referenced by this extraction."
+            "API relationship validation failed: "
+            f"{total_unresolved} unresolved references"
         )
 
 
 # ============================================================
-# BIGQUERY SCHEMAS
+# 16. BIGQUERY SCHEMAS
 # ============================================================
 
-CAMPAIGN_SCHEMA = [
-    bigquery.SchemaField(
+def make_schema(
+    columns,
+    required=()
+):
+
+    return [
+        bigquery.SchemaField(
+            name,
+            dtype,
+            mode=(
+                "REQUIRED"
+                if name in required
+                else "NULLABLE"
+            )
+        )
+        for name, dtype in columns
+    ]
+
+
+CAMPAIGN_SCHEMA = make_schema(
+    [
+        ("ad_account_id", "STRING"),
+        ("business", "STRING"),
+        ("campaign_id", "STRING"),
+        ("campaign_name", "STRING"),
+        ("status", "STRING"),
+        ("effective_status", "STRING"),
+        ("created_time", "TIMESTAMP"),
+        ("updated_time", "TIMESTAMP"),
+        ("etl_loaded_at", "TIMESTAMP")
+    ],
+    required=(
         "ad_account_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "business",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "campaign_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "campaign_name",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "status",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "effective_status",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "created_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "updated_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "etl_loaded_at",
-        "TIMESTAMP",
-    ),
-]
+        "campaign_id"
+    )
+)
 
 
-ADSET_SCHEMA = [
-    bigquery.SchemaField(
+ADSET_SCHEMA = make_schema(
+    [
+        ("ad_account_id", "STRING"),
+        ("business", "STRING"),
+        ("campaign_id", "STRING"),
+        ("adset_id", "STRING"),
+        ("adset_name", "STRING"),
+        ("status", "STRING"),
+        ("effective_status", "STRING"),
+        ("created_time", "TIMESTAMP"),
+        ("updated_time", "TIMESTAMP"),
+        ("start_time", "TIMESTAMP"),
+        ("end_time", "TIMESTAMP"),
+        ("daily_budget", "NUMERIC"),
+        ("lifetime_budget", "NUMERIC"),
+        ("budget_remaining", "NUMERIC"),
+        ("etl_loaded_at", "TIMESTAMP")
+    ],
+    required=(
         "ad_account_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "business",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "campaign_id",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "adset_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "adset_name",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "status",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "effective_status",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "created_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "updated_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "start_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "end_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "daily_budget",
-        "NUMERIC",
-    ),
-    bigquery.SchemaField(
-        "lifetime_budget",
-        "NUMERIC",
-    ),
-    bigquery.SchemaField(
-        "budget_remaining",
-        "NUMERIC",
-    ),
-    bigquery.SchemaField(
-        "etl_loaded_at",
-        "TIMESTAMP",
-    ),
-]
+        "adset_id"
+    )
+)
 
 
-AD_SCHEMA = [
-    bigquery.SchemaField(
+AD_SCHEMA = make_schema(
+    [
+        ("ad_account_id", "STRING"),
+        ("business", "STRING"),
+        ("campaign_id", "STRING"),
+        ("adset_id", "STRING"),
+        ("ad_id", "STRING"),
+        ("ad_name", "STRING"),
+        ("status", "STRING"),
+        ("effective_status", "STRING"),
+        ("created_time", "TIMESTAMP"),
+        ("updated_time", "TIMESTAMP"),
+        ("etl_loaded_at", "TIMESTAMP")
+    ],
+    required=(
         "ad_account_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "business",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "campaign_id",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "adset_id",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "ad_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "ad_name",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "status",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "effective_status",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "created_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "updated_time",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "etl_loaded_at",
-        "TIMESTAMP",
-    ),
-]
+        "ad_id"
+    )
+)
 
 
-INSIGHT_SCHEMA = [
-    bigquery.SchemaField(
+INSIGHT_SCHEMA = make_schema(
+    [
+        ("date", "DATE"),
+        ("ad_account_id", "STRING"),
+        ("business", "STRING"),
+        ("campaign_id", "STRING"),
+        ("adset_id", "STRING"),
+        ("ad_id", "STRING"),
+        ("spend", "NUMERIC"),
+        ("impressions", "INTEGER"),
+        ("reach", "INTEGER"),
+        ("clicks", "INTEGER"),
+        ("leads", "INTEGER"),
+        ("created_at", "TIMESTAMP"),
+        ("updated_at", "TIMESTAMP")
+    ],
+    required=(
         "date",
-        "DATE",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
         "ad_account_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "business",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "campaign_id",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "adset_id",
-        "STRING",
-    ),
-    bigquery.SchemaField(
-        "ad_id",
-        "STRING",
-        mode="REQUIRED",
-    ),
-    bigquery.SchemaField(
-        "spend",
-        "NUMERIC",
-    ),
-    bigquery.SchemaField(
-        "impressions",
-        "INTEGER",
-    ),
-    bigquery.SchemaField(
-        "reach",
-        "INTEGER",
-    ),
-    bigquery.SchemaField(
-        "clicks",
-        "INTEGER",
-    ),
-    bigquery.SchemaField(
-        "leads",
-        "INTEGER",
-    ),
-    bigquery.SchemaField(
-        "created_at",
-        "TIMESTAMP",
-    ),
-    bigquery.SchemaField(
-        "updated_at",
-        "TIMESTAMP",
-    ),
-]
+        "ad_id"
+    )
+)
 
 
 # ============================================================
-# STAGING
+# 17. LOAD TO STAGING
 # ============================================================
 
 def load_staging(
-    dataframe,
+    df,
     table_id,
-    schema,
+    schema
 ):
 
     logger.info(
         "Loading staging %s | rows=%s",
         table_id,
-        len(dataframe),
+        len(df)
     )
 
-    job_config = (
-        bigquery.LoadJobConfig(
-            schema=schema,
-            write_disposition=(
-                bigquery
-                .WriteDisposition
-                .WRITE_TRUNCATE
-            ),
+    job_config = bigquery.LoadJobConfig(
+        schema=schema,
+        write_disposition=(
+            bigquery.WriteDisposition.WRITE_TRUNCATE
         )
     )
 
-    job = (
-        client
-        .load_table_from_dataframe(
-            dataframe,
-            table_id,
-            job_config=job_config,
-        )
+    job = client.load_table_from_dataframe(
+        df,
+        table_id,
+        job_config=job_config
     )
 
     job.result()
 
-    table = client.get_table(
+    actual = client.get_table(
         table_id
-    )
+    ).num_rows
 
-    if table.num_rows != len(dataframe):
+    if actual != len(df):
 
         raise RuntimeError(
-            f"Staging row count mismatch "
-            f"for {table_id}: "
-            f"expected={len(dataframe)}, "
-            f"actual={table.num_rows}"
+            f"Staging mismatch {table_id}: "
+            f"expected={len(df)}, actual={actual}"
         )
 
     logger.info(
-        "Staging load PASS | %s | rows=%s",
+        "Staging PASS | %s | rows=%s",
         table_id,
-        table.num_rows,
+        actual
     )
 
 
 # ============================================================
-# MERGE CAMPAIGNS
+# 18. MASTER & INSIGHTS MERGE
 # ============================================================
 
-def merge_campaigns():
+def merge_master(
+    table_id,
+    staging_id,
+    schema,
+    key_columns,
+    insert_extra=None,
+    skip_update=()
+):
+    """
+    Generic BigQuery MERGE.
 
-    query = f"""
-    MERGE `{CAMPAIGN_TABLE}` AS T
-
-    USING `{STAGING_CAMPAIGN_TABLE}` AS S
-
-    ON
-        T.ad_account_id = S.ad_account_id
-        AND T.campaign_id = S.campaign_id
-
-    WHEN MATCHED THEN
-        UPDATE SET
-            T.business = S.business,
-            T.campaign_name = S.campaign_name,
-            T.status = S.status,
-            T.effective_status = S.effective_status,
-            T.created_time = S.created_time,
-            T.updated_time = S.updated_time,
-            T.etl_loaded_at = S.etl_loaded_at
-
-    WHEN NOT MATCHED THEN
-        INSERT (
-            ad_account_id,
-            business,
-            campaign_id,
-            campaign_name,
-            campaign_type,
-            status,
-            effective_status,
-            created_time,
-            updated_time,
-            etl_loaded_at
-        )
-
-        VALUES (
-            S.ad_account_id,
-            S.business,
-            S.campaign_id,
-            S.campaign_name,
-            NULL,
-            S.status,
-            S.effective_status,
-            S.created_time,
-            S.updated_time,
-            S.etl_loaded_at
-        )
+    Existing rows are updated.
+    New rows are inserted.
+    Production tables are never truncated.
     """
 
-    client.query(
-        query
-    ).result()
+    columns = [
+        field.name
+        for field in schema
+    ]
 
-    logger.info(
-        "Campaign MERGE completed."
+    update_columns = [
+        col
+        for col in columns
+        if (
+            col not in key_columns
+            and col not in skip_update
+        )
+    ]
+
+    update_sql = ",\n            ".join(
+        f"T.`{col}` = S.`{col}`"
+        for col in update_columns
     )
 
+    insert_cols = (
+        columns
+        + list((insert_extra or {}).keys())
+    )
 
-# ============================================================
-# MERGE ADSETS
-# ============================================================
+    insert_values = (
+        [
+            f"S.`{col}`"
+            for col in columns
+        ]
+        + list((insert_extra or {}).values())
+    )
 
-def merge_adsets():
+    join_sql = " AND ".join(
+        f"T.`{col}` = S.`{col}`"
+        for col in key_columns
+    )
+
+    insert_column_sql = ", ".join(
+        f"`{col}`"
+        for col in insert_cols
+    )
+
+    insert_value_sql = ", ".join(
+        insert_values
+    )
 
     query = f"""
-    MERGE `{ADSET_TABLE}` AS T
+        MERGE `{table_id}` AS T
 
-    USING `{STAGING_ADSET_TABLE}` AS S
+        USING `{staging_id}` AS S
 
-    ON
-        T.ad_account_id = S.ad_account_id
-        AND T.adset_id = S.adset_id
+        ON {join_sql}
 
-    WHEN MATCHED THEN
-        UPDATE SET
-            T.business = S.business,
-            T.campaign_id = S.campaign_id,
-            T.adset_name = S.adset_name,
-            T.status = S.status,
-            T.effective_status = S.effective_status,
-            T.created_time = S.created_time,
-            T.updated_time = S.updated_time,
-            T.start_time = S.start_time,
-            T.end_time = S.end_time,
-            T.daily_budget = S.daily_budget,
-            T.lifetime_budget = S.lifetime_budget,
-            T.budget_remaining = S.budget_remaining,
-            T.etl_loaded_at = S.etl_loaded_at
+        WHEN MATCHED THEN
+            UPDATE SET
+                {update_sql}
 
-    WHEN NOT MATCHED THEN
-        INSERT (
-            ad_account_id,
-            business,
-            campaign_id,
-            adset_id,
-            adset_name,
-            status,
-            effective_status,
-            created_time,
-            updated_time,
-            start_time,
-            end_time,
-            daily_budget,
-            lifetime_budget,
-            budget_remaining,
-            etl_loaded_at
-        )
-
-        VALUES (
-            S.ad_account_id,
-            S.business,
-            S.campaign_id,
-            S.adset_id,
-            S.adset_name,
-            S.status,
-            S.effective_status,
-            S.created_time,
-            S.updated_time,
-            S.start_time,
-            S.end_time,
-            S.daily_budget,
-            S.lifetime_budget,
-            S.budget_remaining,
-            S.etl_loaded_at
-        )
+        WHEN NOT MATCHED THEN
+            INSERT ({insert_column_sql})
+            VALUES ({insert_value_sql})
     """
 
-    client.query(
-        query
-    ).result()
+    job = client.query(query)
+
+    job.result()
 
     logger.info(
-        "Adset MERGE completed."
+        "MERGE PASS | %s | affected_rows=%s",
+        table_id,
+        job.num_dml_affected_rows
     )
 
 
 # ============================================================
-# MERGE ADS
-# ============================================================
-
-def merge_ads():
-
-    query = f"""
-    MERGE `{AD_TABLE}` AS T
-
-    USING `{STAGING_AD_TABLE}` AS S
-
-    ON
-        T.ad_account_id = S.ad_account_id
-        AND T.ad_id = S.ad_id
-
-    WHEN MATCHED THEN
-        UPDATE SET
-            T.business = S.business,
-            T.campaign_id = S.campaign_id,
-            T.adset_id = S.adset_id,
-            T.ad_name = S.ad_name,
-            T.status = S.status,
-            T.effective_status = S.effective_status,
-            T.created_time = S.created_time,
-            T.updated_time = S.updated_time,
-            T.etl_loaded_at = S.etl_loaded_at
-
-    WHEN NOT MATCHED THEN
-        INSERT (
-            ad_account_id,
-            business,
-            campaign_id,
-            adset_id,
-            ad_id,
-            ad_name,
-            status,
-            effective_status,
-            created_time,
-            updated_time,
-            etl_loaded_at
-        )
-
-        VALUES (
-            S.ad_account_id,
-            S.business,
-            S.campaign_id,
-            S.adset_id,
-            S.ad_id,
-            S.ad_name,
-            S.status,
-            S.effective_status,
-            S.created_time,
-            S.updated_time,
-            S.etl_loaded_at
-        )
-    """
-
-    client.query(
-        query
-    ).result()
-
-    logger.info(
-        "Ad MERGE completed."
-    )
-
-
-# ============================================================
-# MERGE INSIGHTS
-# ============================================================
-
-def merge_insights():
-
-    query = f"""
-    MERGE `{INSIGHTS_TABLE}` AS T
-
-    USING `{STAGING_INSIGHTS_TABLE}` AS S
-
-    ON
-        T.date = S.date
-        AND T.ad_account_id = S.ad_account_id
-        AND T.ad_id = S.ad_id
-
-    WHEN MATCHED THEN
-        UPDATE SET
-            T.business = S.business,
-            T.campaign_id = S.campaign_id,
-            T.adset_id = S.adset_id,
-            T.spend = S.spend,
-            T.impressions = S.impressions,
-            T.reach = S.reach,
-            T.clicks = S.clicks,
-            T.leads = S.leads,
-            T.updated_at = S.updated_at
-
-    WHEN NOT MATCHED THEN
-        INSERT (
-            date,
-            ad_account_id,
-            business,
-            campaign_id,
-            adset_id,
-            ad_id,
-            spend,
-            impressions,
-            reach,
-            clicks,
-            leads,
-            created_at,
-            updated_at
-        )
-
-        VALUES (
-            S.date,
-            S.ad_account_id,
-            S.business,
-            S.campaign_id,
-            S.adset_id,
-            S.ad_id,
-            S.spend,
-            S.impressions,
-            S.reach,
-            S.clicks,
-            S.leads,
-            S.created_at,
-            S.updated_at
-        )
-    """
-
-    client.query(
-        query
-    ).result()
-
-    logger.info(
-        "Insight MERGE completed."
-    )
-
-
-# ============================================================
-# DAILY ADSET BUDGET SNAPSHOT
+# 19. DAILY ADSET BUDGET SNAPSHOT
 # ============================================================
 
 def merge_adset_budget_snapshot():
 
     query = f"""
-    MERGE `{ADSET_BUDGET_SNAPSHOT_TABLE}` AS T
+    MERGE `{BUDGET_TABLE}` AS T
 
     USING (
         SELECT
@@ -2020,14 +1608,12 @@ def merge_adset_budget_snapshot():
 
             CASE
                 WHEN COALESCE(
-                    a.daily_budget,
-                    0
+                    a.daily_budget, 0
                 ) > 0
                     THEN a.daily_budget
 
                 WHEN COALESCE(
-                    a.lifetime_budget,
-                    0
+                    a.lifetime_budget, 0
                 ) > 0
                     THEN a.lifetime_budget
 
@@ -2036,14 +1622,12 @@ def merge_adset_budget_snapshot():
 
             CASE
                 WHEN COALESCE(
-                    a.daily_budget,
-                    0
+                    a.daily_budget, 0
                 ) > 0
                     THEN 'Daily'
 
                 WHEN COALESCE(
-                    a.lifetime_budget,
-                    0
+                    a.lifetime_budget, 0
                 ) > 0
                     THEN 'Lifetime'
 
@@ -2056,62 +1640,29 @@ def merge_adset_budget_snapshot():
         FROM `{STAGING_ADSET_TABLE}` AS a
 
         LEFT JOIN `{STAGING_CAMPAIGN_TABLE}` AS c
-            ON
-                a.ad_account_id =
-                    c.ad_account_id
-
-                AND a.campaign_id =
-                    c.campaign_id
+            ON a.ad_account_id = c.ad_account_id
+            AND a.campaign_id = c.campaign_id
 
     ) AS S
 
-    ON
-        T.snapshot_date =
-            S.snapshot_date
-
-        AND T.ad_account_id =
-            S.ad_account_id
-
-        AND T.adset_id =
-            S.adset_id
+    ON T.snapshot_date = S.snapshot_date
+       AND T.ad_account_id = S.ad_account_id
+       AND T.adset_id = S.adset_id
 
     WHEN MATCHED THEN
         UPDATE SET
-            T.business =
-                S.business,
-
-            T.campaign_id =
-                S.campaign_id,
-
-            T.campaign_name =
-                S.campaign_name,
-
-            T.adset_name =
-                S.adset_name,
-
-            T.start_time =
-                S.start_time,
-
-            T.end_time =
-                S.end_time,
-
-            T.daily_budget =
-                S.daily_budget,
-
-            T.lifetime_budget =
-                S.lifetime_budget,
-
-            T.budget_remaining =
-                S.budget_remaining,
-
-            T.ad_set_budget =
-                S.ad_set_budget,
-
-            T.ad_set_budget_type =
-                S.ad_set_budget_type,
-
-            T.snapshot_at =
-                S.snapshot_at
+            T.business = S.business,
+            T.campaign_id = S.campaign_id,
+            T.campaign_name = S.campaign_name,
+            T.adset_name = S.adset_name,
+            T.start_time = S.start_time,
+            T.end_time = S.end_time,
+            T.daily_budget = S.daily_budget,
+            T.lifetime_budget = S.lifetime_budget,
+            T.budget_remaining = S.budget_remaining,
+            T.ad_set_budget = S.ad_set_budget,
+            T.ad_set_budget_type = S.ad_set_budget_type,
+            T.snapshot_at = S.snapshot_at
 
     WHEN NOT MATCHED THEN
         INSERT (
@@ -2151,98 +1702,87 @@ def merge_adset_budget_snapshot():
         )
     """
 
-    client.query(
-        query
-    ).result()
+    client.query(query).result()
 
     logger.info(
-        "Adset budget snapshot MERGE completed."
+        "Adset budget snapshot MERGE completed"
     )
 
+
+# ============================================================
+# 20. VALIDATE ADSET BUDGET SNAPSHOT
+# ============================================================
 
 def validate_adset_budget_snapshot():
 
     query = f"""
-    WITH staging AS (
+        WITH staging AS (
+            SELECT
+                business,
+                COUNT(*) AS expected_rows,
+                COUNT(DISTINCT adset_id)
+                    AS expected_unique_adsets
+
+            FROM `{STAGING_ADSET_TABLE}`
+
+            GROUP BY business
+        ),
+
+        snapshot AS (
+            SELECT
+                business,
+                COUNT(*) AS actual_rows,
+                COUNT(DISTINCT adset_id)
+                    AS actual_unique_adsets
+
+            FROM `{BUDGET_TABLE}`
+
+            WHERE snapshot_date =
+                CURRENT_DATE('Asia/Jakarta')
+
+            GROUP BY business
+        )
 
         SELECT
-            business,
-            COUNT(*) AS expected_rows,
-            COUNT(DISTINCT adset_id)
-                AS expected_unique_adsets
+            s.business,
+            s.expected_rows,
 
-        FROM `{STAGING_ADSET_TABLE}`
-
-        GROUP BY business
-    ),
-
-    snapshot AS (
-
-        SELECT
-            business,
-            COUNT(*) AS actual_rows,
-            COUNT(DISTINCT adset_id)
-                AS actual_unique_adsets
-
-        FROM `{ADSET_BUDGET_SNAPSHOT_TABLE}`
-
-        WHERE snapshot_date =
-            CURRENT_DATE('Asia/Jakarta')
-
-        GROUP BY business
-    )
-
-    SELECT
-        s.business,
-
-        s.expected_rows,
-
-        COALESCE(
-            h.actual_rows,
-            0
-        ) AS actual_rows,
-
-        s.expected_unique_adsets,
-
-        COALESCE(
-            h.actual_unique_adsets,
-            0
-        ) AS actual_unique_adsets,
-
-        s.expected_rows =
             COALESCE(
-                h.actual_rows,
-                0
-            ) AS row_count_match,
+                h.actual_rows, 0
+            ) AS actual_rows,
 
-        s.expected_unique_adsets =
+            s.expected_unique_adsets,
+
             COALESCE(
-                h.actual_unique_adsets,
-                0
-            ) AS unique_adsets_match
+                h.actual_unique_adsets, 0
+            ) AS actual_unique_adsets,
 
-    FROM staging AS s
+            s.expected_rows =
+                COALESCE(h.actual_rows, 0)
+                AS row_count_match,
 
-    LEFT JOIN snapshot AS h
-        USING (business)
+            s.expected_unique_adsets =
+                COALESCE(h.actual_unique_adsets, 0)
+                AS unique_adsets_match
 
-    ORDER BY s.business
+        FROM staging AS s
+
+        LEFT JOIN snapshot AS h
+            USING (business)
+
+        ORDER BY s.business
     """
 
-    result = (
-        client
-        .query(query)
-        .to_dataframe()
-    )
+    df = client.query(query).to_dataframe()
+
+    cols = [
+        "row_count_match",
+        "unique_adsets_match"
+    ]
 
     passed = (
-        not result.empty
-        and result[
-            [
-                "row_count_match",
-                "unique_adsets_match",
-            ]
-        ]
+        not df.empty
+        and df[cols]
         .fillna(False)
         .all()
         .all()
@@ -2251,137 +1791,108 @@ def validate_adset_budget_snapshot():
     if not passed:
 
         logger.error(
-            "Adset budget snapshot mismatch:\n%s",
-            result.to_string(
-                index=False
-            ),
+            "Budget snapshot mismatch:\n%s",
+            df.to_string(index=False)
         )
 
         raise RuntimeError(
-            "Adset budget snapshot "
-            "validation failed."
+            "Adset budget snapshot validation failed"
         )
 
     logger.info(
-        "Adset budget snapshot validation: "
-        "PASS\n%s",
-        result.to_string(
-            index=False
-        ),
+        "Budget snapshot validation PASS\n%s",
+        df.to_string(index=False)
     )
 
 
 # ============================================================
-# PRODUCTION DUPLICATE VALIDATION
+# 21. PRODUCTION DUPLICATE VALIDATION
 # ============================================================
 
 def validate_production_duplicates():
 
     query = f"""
-    SELECT
-        SUM(duplicate_groups)
-            AS duplicate_groups
-
-    FROM (
-
         SELECT
-            COUNT(*) AS duplicate_groups
+            SUM(duplicate_groups)
+                AS duplicate_groups
 
         FROM (
+
             SELECT
-                ad_account_id,
-                campaign_id
+                COUNT(*) AS duplicate_groups
 
-            FROM `{CAMPAIGN_TABLE}`
+            FROM (
+                SELECT
+                    ad_account_id,
+                    campaign_id
 
-            GROUP BY
-                ad_account_id,
-                campaign_id
+                FROM `{CAMPAIGN_TABLE}`
 
-            HAVING COUNT(*) > 1
+                GROUP BY 1, 2
+                HAVING COUNT(*) > 1
+            )
+
+            UNION ALL
+
+            SELECT COUNT(*)
+
+            FROM (
+                SELECT
+                    ad_account_id,
+                    adset_id
+
+                FROM `{ADSET_TABLE}`
+
+                GROUP BY 1, 2
+                HAVING COUNT(*) > 1
+            )
+
+            UNION ALL
+
+            SELECT COUNT(*)
+
+            FROM (
+                SELECT
+                    ad_account_id,
+                    ad_id
+
+                FROM `{AD_TABLE}`
+
+                GROUP BY 1, 2
+                HAVING COUNT(*) > 1
+            )
+
+            UNION ALL
+
+            SELECT COUNT(*)
+
+            FROM (
+                SELECT
+                    date,
+                    ad_account_id,
+                    ad_id
+
+                FROM `{INSIGHTS_TABLE}`
+
+                GROUP BY 1, 2, 3
+                HAVING COUNT(*) > 1
+            )
         )
-
-        UNION ALL
-
-        SELECT
-            COUNT(*) AS duplicate_groups
-
-        FROM (
-            SELECT
-                ad_account_id,
-                adset_id
-
-            FROM `{ADSET_TABLE}`
-
-            GROUP BY
-                ad_account_id,
-                adset_id
-
-            HAVING COUNT(*) > 1
-        )
-
-        UNION ALL
-
-        SELECT
-            COUNT(*) AS duplicate_groups
-
-        FROM (
-            SELECT
-                ad_account_id,
-                ad_id
-
-            FROM `{AD_TABLE}`
-
-            GROUP BY
-                ad_account_id,
-                ad_id
-
-            HAVING COUNT(*) > 1
-        )
-
-        UNION ALL
-
-        SELECT
-            COUNT(*) AS duplicate_groups
-
-        FROM (
-            SELECT
-                date,
-                ad_account_id,
-                ad_id
-
-            FROM `{INSIGHTS_TABLE}`
-
-            GROUP BY
-                date,
-                ad_account_id,
-                ad_id
-
-            HAVING COUNT(*) > 1
-        )
-    )
     """
 
-    result = (
-        client
-        .query(query)
-        .to_dataframe()
-    )
+    df = client.query(query).to_dataframe()
 
-    duplicate_groups = int(
-        result[
-            "duplicate_groups"
-        ]
+    count = int(
+        df["duplicate_groups"]
         .fillna(0)
         .iloc[0]
     )
 
-    if duplicate_groups != 0:
+    if count:
 
         raise RuntimeError(
-            "Production duplicate validation "
-            f"failed: {duplicate_groups} "
-            "duplicate groups."
+            "Production duplicate validation failed: "
+            f"{count} groups"
         )
 
     logger.info(
@@ -2390,211 +1901,162 @@ def validate_production_duplicates():
 
 
 # ============================================================
-# PRODUCTION RELATIONSHIP VALIDATION
+# 22. PRODUCTION RELATIONSHIP VALIDATION
 # ============================================================
 
 def validate_production_relationships():
 
     query = f"""
-    SELECT
+        SELECT
+            COUNTIF(
+                c.campaign_id IS NULL
+            ) AS missing_campaign,
 
-        COUNTIF(
-            c.campaign_id IS NULL
-        ) AS missing_campaign,
+            COUNTIF(
+                s.adset_id IS NULL
+            ) AS missing_adset,
 
-        COUNTIF(
-            s.adset_id IS NULL
-        ) AS missing_adset,
+            COUNTIF(
+                a.ad_id IS NULL
+            ) AS missing_ad
 
-        COUNTIF(
-            a.ad_id IS NULL
-        ) AS missing_ad
+        FROM `{INSIGHTS_TABLE}` AS i
 
-    FROM `{INSIGHTS_TABLE}` AS i
+        LEFT JOIN `{CAMPAIGN_TABLE}` AS c
+            ON i.ad_account_id = c.ad_account_id
+            AND i.campaign_id = c.campaign_id
 
-    LEFT JOIN `{CAMPAIGN_TABLE}` AS c
-        ON
-            i.ad_account_id =
-                c.ad_account_id
+        LEFT JOIN `{ADSET_TABLE}` AS s
+            ON i.ad_account_id = s.ad_account_id
+            AND i.adset_id = s.adset_id
 
-            AND i.campaign_id =
-                c.campaign_id
-
-    LEFT JOIN `{ADSET_TABLE}` AS s
-        ON
-            i.ad_account_id =
-                s.ad_account_id
-
-            AND i.adset_id =
-                s.adset_id
-
-    LEFT JOIN `{AD_TABLE}` AS a
-        ON
-            i.ad_account_id =
-                a.ad_account_id
-
-            AND i.ad_id =
-                a.ad_id
+        LEFT JOIN `{AD_TABLE}` AS a
+            ON i.ad_account_id = a.ad_account_id
+            AND i.ad_id = a.ad_id
     """
 
-    result = (
-        client
-        .query(query)
-        .to_dataframe()
+    row = next(
+        iter(client.query(query).result())
     )
 
-    missing_campaign = int(
-        result[
-            "missing_campaign"
-        ].iloc[0]
-    )
-
-    missing_adset = int(
-        result[
-            "missing_adset"
-        ].iloc[0]
-    )
-
-    missing_ad = int(
-        result[
+    missing = {
+        key: int(row[key])
+        for key in (
+            "missing_campaign",
+            "missing_adset",
             "missing_ad"
-        ].iloc[0]
-    )
+        )
+    }
 
     logger.info(
-        "Production relationships | "
-        "campaign=%s | "
-        "adset=%s | "
-        "ad=%s",
-        missing_campaign,
-        missing_adset,
-        missing_ad,
+        "Production relationships: %s",
+        missing
     )
 
-    if (
-        missing_campaign != 0
-        or missing_adset != 0
-        or missing_ad != 0
-    ):
+    if any(missing.values()):
 
         raise RuntimeError(
-            "Production relationship "
-            "validation failed."
+            "Production relationship validation failed"
         )
 
     logger.info(
-        "Production relationship "
-        "validation: PASS"
+        "Production relationship validation: PASS"
     )
 
 
 # ============================================================
-# STAGING VS PRODUCTION LOOKBACK
+# 23. STAGING VS PRODUCTION INSIGHTS
 # ============================================================
 
 def validate_insight_snapshot():
 
     query = f"""
-    WITH staging AS (
+        WITH staging AS (
+            SELECT
+                business,
+                COUNT(*) AS row_count,
+                SUM(spend) AS spend,
+                SUM(impressions) AS impressions,
+                SUM(reach) AS reach,
+                SUM(clicks) AS clicks,
+                SUM(leads) AS leads
 
-        SELECT
-            business,
-            COUNT(*) AS row_count,
-            SUM(spend) AS spend,
-            SUM(impressions) AS impressions,
-            SUM(reach) AS reach,
-            SUM(clicks) AS clicks,
-            SUM(leads) AS leads
+            FROM `{STAGING_INSIGHTS_TABLE}`
 
-        FROM `{STAGING_INSIGHTS_TABLE}`
+            GROUP BY business
+        ),
 
-        GROUP BY business
-    ),
+        production AS (
+            SELECT
+                business,
+                COUNT(*) AS row_count,
+                SUM(spend) AS spend,
+                SUM(impressions) AS impressions,
+                SUM(reach) AS reach,
+                SUM(clicks) AS clicks,
+                SUM(leads) AS leads
 
-    production AS (
+            FROM `{INSIGHTS_TABLE}`
 
-        SELECT
-            business,
-            COUNT(*) AS row_count,
-            SUM(spend) AS spend,
-            SUM(impressions) AS impressions,
-            SUM(reach) AS reach,
-            SUM(clicks) AS clicks,
-            SUM(leads) AS leads
+            WHERE date BETWEEN
+                DATE('{INSIGHT_START_DATE}')
+                AND DATE('{INSIGHT_END_DATE}')
 
-        FROM `{INSIGHTS_TABLE}`
+            AND business IN (
+                'ESC',
+                'ESL',
+                'EHL',
+                'SKIN+',
+                'SLIM+'
+            )
 
-        WHERE date BETWEEN
-            DATE('{INSIGHT_START_DATE}')
-            AND DATE('{INSIGHT_END_DATE}')
-
-        AND business IN (
-            'ESC',
-            'ESL',
-            'EHL',
-            'SKIN+',
-            'SLIM+'
+            GROUP BY business
         )
 
-        GROUP BY business
-    )
+        SELECT
+            s.business,
 
-    SELECT
-        s.business,
+            s.row_count = p.row_count
+                AS row_count_match,
 
-        s.row_count =
-            p.row_count
-            AS row_count_match,
+            s.spend = p.spend
+                AS spend_match,
 
-        s.spend =
-            p.spend
-            AS spend_match,
+            s.impressions = p.impressions
+                AS impressions_match,
 
-        s.impressions =
-            p.impressions
-            AS impressions_match,
+            s.reach = p.reach
+                AS reach_match,
 
-        s.reach =
-            p.reach
-            AS reach_match,
+            s.clicks = p.clicks
+                AS clicks_match,
 
-        s.clicks =
-            p.clicks
-            AS clicks_match,
+            s.leads = p.leads
+                AS leads_match
 
-        s.leads =
-            p.leads
-            AS leads_match
+        FROM staging AS s
 
-    FROM staging AS s
+        LEFT JOIN production AS p
+            USING (business)
 
-    LEFT JOIN production AS p
-        USING (business)
-
-    ORDER BY s.business
+        ORDER BY s.business
     """
 
-    result = (
-        client
-        .query(query)
-        .to_dataframe()
-    )
+    df = client.query(query).to_dataframe()
 
-    match_columns = [
+    cols = [
         "row_count_match",
         "spend_match",
         "impressions_match",
         "reach_match",
         "clicks_match",
-        "leads_match",
+        "leads_match"
     ]
 
     passed = (
-        not result.empty
-        and len(result) == len(ACCOUNT_MAP)
-        and result[
-            match_columns
-        ]
+        not df.empty
+        and len(df) == len(ACCOUNT_MAP)
+        and df[cols]
         .fillna(False)
         .all()
         .all()
@@ -2604,78 +2066,66 @@ def validate_insight_snapshot():
 
         logger.error(
             "Insight snapshot mismatch:\n%s",
-            result.to_string(
-                index=False
-            ),
+            df.to_string(index=False)
         )
 
         raise RuntimeError(
-            "Insight staging vs production "
-            "validation failed."
+            "Insight staging vs production validation failed"
         )
 
     logger.info(
-        "Insight staging vs production: "
-        "PASS\n%s",
-        result.to_string(
-            index=False
-        ),
+        "Insight staging vs production: PASS\n%s",
+        df.to_string(index=False)
     )
 
 
 # ============================================================
-# FRESHNESS
+# 24. FRESHNESS LOGGING
 # ============================================================
 
 def log_freshness():
 
     query = f"""
-    SELECT
-        business,
-        MIN(date) AS min_date,
-        MAX(date) AS max_date,
-        COUNT(*) AS row_count,
-        SUM(spend) AS spend,
-        SUM(leads) AS leads
+        SELECT
+            business,
+            MIN(date) AS min_date,
+            MAX(date) AS max_date,
+            COUNT(*) AS row_count,
+            SUM(spend) AS spend,
+            SUM(leads) AS leads
 
-    FROM `{INSIGHTS_TABLE}`
+        FROM `{INSIGHTS_TABLE}`
 
-    WHERE business IN (
-        'ESC',
-        'ESL',
-        'EHL',
-        'SKIN+',
-        'SLIM+'
-    )
+        WHERE business IN (
+            'ESC',
+            'ESL',
+            'EHL',
+            'SKIN+',
+            'SLIM+'
+        )
 
-    GROUP BY business
+        GROUP BY business
 
-    ORDER BY business
+        ORDER BY business
     """
 
-    result = (
-        client
-        .query(query)
-        .to_dataframe()
-    )
+    df = client.query(query).to_dataframe()
 
     logger.info(
         "Insights freshness:\n%s",
-        result.to_string(
-            index=False
-        ),
+        df.to_string(index=False)
     )
 
 
 # ============================================================
-# EXTRACTION SUMMARY
+# 25. EXTRACTION SUMMARY
 # ============================================================
 
 def log_extraction_summary(
     campaigns,
     adsets,
     ads,
-    insights,
+    insights
 ):
 
     logger.info(
@@ -2690,167 +2140,46 @@ def log_extraction_summary(
         "========================================"
     )
 
-    for business in ACCOUNT_MAP.keys():
+    for business in ACCOUNT_MAP:
 
-        campaign_count = len(
-            campaigns[
-                campaigns["business"]
-                == business
-            ]
-        )
-
-        adset_count = len(
-            adsets[
-                adsets["business"]
-                == business
-            ]
-        )
-
-        ad_count = len(
-            ads[
-                ads["business"]
-                == business
-            ]
-        )
-
-        insight_subset = (
-            insights[
-                insights["business"]
-                == business
-            ]
-        )
-
-        insight_count = len(
-            insight_subset
-        )
-
-        spend = sum(
-            insight_subset["spend"]
-        )
-
-        leads = int(
-            insight_subset["leads"]
-            .sum()
-        )
+        subset = insights.loc[
+            insights["business"] == business
+        ]
 
         logger.info(
-            "%s | campaigns=%s | "
-            "adsets=%s | ads=%s | "
-            "insights=%s | spend=%s | "
-            "leads=%s",
+            "%s | campaigns=%s | adsets=%s | "
+            "ads=%s | insights=%s | spend=%s | leads=%s",
+
             business,
-            campaign_count,
-            adset_count,
-            ad_count,
-            insight_count,
-            spend,
-            leads,
+
+            int(
+                (
+                    campaigns["business"] == business
+                ).sum()
+            ),
+
+            int(
+                (
+                    adsets["business"] == business
+                ).sum()
+            ),
+
+            int(
+                (
+                    ads["business"] == business
+                ).sum()
+            ),
+
+            len(subset),
+
+            sum(subset["spend"]),
+
+            int(subset["leads"].sum())
         )
 
 
 # ============================================================
-# EXTRACT ALL DATA
-# ============================================================
-
-def extract_all():
-
-    campaigns = []
-    adsets = []
-    ads = []
-    insights = []
-
-    for (
-        business,
-        config,
-    ) in ACCOUNT_MAP.items():
-
-        ad_account_id = (
-            config["account_id"]
-        )
-
-        token_group = (
-            config["token_group"]
-        )
-
-        access_token = (
-            get_access_token(
-                token_group
-            )
-        )
-
-        logger.info(
-            "========================================"
-        )
-
-        logger.info(
-            "ACCOUNT START | "
-            "business=%s | "
-            "account_id=%s | "
-            "token_group=%s",
-            business,
-            ad_account_id,
-            token_group,
-        )
-
-        logger.info(
-            "========================================"
-        )
-
-        campaigns.extend(
-            extract_campaigns(
-                business=business,
-                ad_account_id=ad_account_id,
-                access_token=access_token,
-            )
-        )
-
-        adsets.extend(
-            extract_adsets(
-                business=business,
-                ad_account_id=ad_account_id,
-                access_token=access_token,
-            )
-        )
-
-        ads.extend(
-            extract_ads(
-                business=business,
-                ad_account_id=ad_account_id,
-                access_token=access_token,
-            )
-        )
-
-        insights.extend(
-            extract_insights(
-                business=business,
-                ad_account_id=ad_account_id,
-                access_token=access_token,
-            )
-        )
-
-        logger.info(
-            "ACCOUNT COMPLETE | %s",
-            business,
-        )
-
-    return (
-        pd.DataFrame(
-            campaigns
-        ),
-        pd.DataFrame(
-            adsets
-        ),
-        pd.DataFrame(
-            ads
-        ),
-        pd.DataFrame(
-            insights
-        ),
-    )
-
-
-# ============================================================
-# MAIN
+# 26. MAIN EXECUTION
 # ============================================================
 
 def main():
@@ -2860,154 +2189,118 @@ def main():
     )
 
     logger.info(
-        "META ADS ETL START"
+        "META ADS ETL START | %s",
+        RUN_TIMESTAMP
     )
 
     logger.info(
-        "========================================"
-    )
-
-    logger.info(
-        "Run timestamp: %s",
-        RUN_TIMESTAMP,
-    )
-
-    logger.info(
-        "Project: %s",
+        "Project=%s | Dataset=%s | API=%s",
         PROJECT_ID,
-    )
-
-    logger.info(
-        "Dataset: %s",
         DATASET_ID,
-    )
-
-    logger.info(
-        "Meta API version: %s",
-        META_API_VERSION,
-    )
-
-    logger.info(
-        "Insight lookback days: %s",
-        INSIGHT_LOOKBACK_DAYS,
+        META_API_VERSION
     )
 
     logger.info(
         "Insight range: %s -> %s",
         INSIGHT_START_DATE,
-        INSIGHT_END_DATE,
+        INSIGHT_END_DATE
     )
 
     logger.info(
         "Accounts: %s",
-        ", ".join(
-            ACCOUNT_MAP.keys()
-        ),
+        ", ".join(ACCOUNT_MAP)
     )
 
     # --------------------------------------------------------
-    # ENVIRONMENT
+    # A. ENVIRONMENT VALIDATION
     # --------------------------------------------------------
 
     validate_environment()
 
     # --------------------------------------------------------
-    # EXTRACT
+    # B. EXTRACT ALL DATA
     # --------------------------------------------------------
 
-    (
-        campaigns,
-        adsets,
-        ads,
-        insights,
-    ) = extract_all()
+    campaigns, adsets, ads, insights = extract_all()
 
     logger.info(
         "Extraction completed | "
-        "campaigns=%s | "
-        "adsets=%s | "
-        "ads=%s | "
-        "insights=%s",
+        "campaigns=%s | adsets=%s | ads=%s | insights=%s",
         len(campaigns),
         len(adsets),
         len(ads),
-        len(insights),
+        len(insights)
     )
 
     # --------------------------------------------------------
-    # NORMALIZE
+    # C. NORMALIZATION
     # --------------------------------------------------------
 
-    campaigns = (
-        normalize_master_dataframe(
-            campaigns
-        )
+    campaigns = normalize_master(
+        campaigns
     )
 
-    adsets = (
-        normalize_adset_dataframe(
-            adsets
-        )
+    adsets = normalize_adsets(
+        adsets
     )
 
-    ads = (
-        normalize_master_dataframe(
-            ads
-        )
+    ads = normalize_master(
+        ads
     )
 
-    insights = (
-        normalize_insights_dataframe(
-            insights
-        )
+    insights = normalize_insights(
+        insights
     )
 
     # --------------------------------------------------------
-    # PRE-LOAD VALIDATION
+    # D. RECOVER MISSING ADS
+    # --------------------------------------------------------
+
+    # This step handles insight ad IDs that are absent
+    # from the latest Meta /ads extraction.
+    #
+    # Check historical BigQuery first.
+    # If absent, try direct Meta lookup.
+    # Never discard insights silently.
+
+    ads = recover_missing_ads(
+        ads,
+        insights
+    )
+
+    # --------------------------------------------------------
+    # E. PRE-LOAD VALIDATION
     # --------------------------------------------------------
 
     validate_dataframe(
         "campaigns",
         campaigns,
-        [
-            "ad_account_id",
-            "campaign_id",
-        ],
+        ["ad_account_id", "campaign_id"]
     )
 
     validate_dataframe(
         "adsets",
         adsets,
-        [
-            "ad_account_id",
-            "adset_id",
-        ],
+        ["ad_account_id", "adset_id"]
     )
 
     validate_dataframe(
         "ads",
         ads,
-        [
-            "ad_account_id",
-            "ad_id",
-        ],
+        ["ad_account_id", "ad_id"]
     )
 
     validate_dataframe(
         "insights",
         insights,
-        [
-            "date",
-            "ad_account_id",
-            "ad_id",
-        ],
+        ["date", "ad_account_id", "ad_id"]
     )
 
     validate_api_relationships(
         campaigns,
         adsets,
         ads,
-        insights,
+        insights
     )
 
     logger.info(
@@ -3015,62 +2308,105 @@ def main():
     )
 
     # --------------------------------------------------------
-    # EXTRACTION SUMMARY
+    # F. EXTRACTION SUMMARY
     # --------------------------------------------------------
 
     log_extraction_summary(
         campaigns,
         adsets,
         ads,
-        insights,
+        insights
     )
 
     # --------------------------------------------------------
-    # STAGING
+    # G. LOAD STAGING TABLES
     # --------------------------------------------------------
 
-    load_staging(
-        campaigns,
-        STAGING_CAMPAIGN_TABLE,
-        CAMPAIGN_SCHEMA,
-    )
+    staging_jobs = [
+        (
+            campaigns,
+            STAGING_CAMPAIGN_TABLE,
+            CAMPAIGN_SCHEMA
+        ),
+        (
+            adsets,
+            STAGING_ADSET_TABLE,
+            ADSET_SCHEMA
+        ),
+        (
+            ads,
+            STAGING_AD_TABLE,
+            AD_SCHEMA
+        ),
+        (
+            insights,
+            STAGING_INSIGHTS_TABLE,
+            INSIGHT_SCHEMA
+        )
+    ]
 
-    load_staging(
-        adsets,
-        STAGING_ADSET_TABLE,
-        ADSET_SCHEMA,
-    )
+    for df, table_id, schema in staging_jobs:
 
-    load_staging(
-        ads,
-        STAGING_AD_TABLE,
-        AD_SCHEMA,
-    )
-
-    load_staging(
-        insights,
-        STAGING_INSIGHTS_TABLE,
-        INSIGHT_SCHEMA,
-    )
+        load_staging(
+            df,
+            table_id,
+            schema
+        )
 
     logger.info(
-        "All staging tables loaded."
+        "All staging tables loaded"
     )
 
     # --------------------------------------------------------
-    # PRODUCTION MERGES
+    # H. MERGE CAMPAIGNS
     # --------------------------------------------------------
 
-    merge_campaigns()
-
-    merge_adsets()
-
-    merge_ads()
-
-    merge_insights()
+    merge_master(
+        CAMPAIGN_TABLE,
+        STAGING_CAMPAIGN_TABLE,
+        CAMPAIGN_SCHEMA,
+        ["ad_account_id", "campaign_id"],
+        insert_extra={
+            "campaign_type": "NULL"
+        }
+    )
 
     # --------------------------------------------------------
-    # BUDGET SNAPSHOT
+    # I. MERGE ADSETS
+    # --------------------------------------------------------
+
+    merge_master(
+        ADSET_TABLE,
+        STAGING_ADSET_TABLE,
+        ADSET_SCHEMA,
+        ["ad_account_id", "adset_id"]
+    )
+
+    # --------------------------------------------------------
+    # J. MERGE ADS
+    # --------------------------------------------------------
+
+    merge_master(
+        AD_TABLE,
+        STAGING_AD_TABLE,
+        AD_SCHEMA,
+        ["ad_account_id", "ad_id"]
+    )
+
+    # --------------------------------------------------------
+    # K. MERGE INSIGHTS
+    # --------------------------------------------------------
+
+    merge_master(
+        INSIGHTS_TABLE,
+        STAGING_INSIGHTS_TABLE,
+        INSIGHT_SCHEMA,
+        ["date", "ad_account_id", "ad_id"],
+        skip_update=("created_at",)
+    )
+
+    # --------------------------------------------------------
+    # L. HISTORICAL BUDGET SNAPSHOT
     # --------------------------------------------------------
 
     merge_adset_budget_snapshot()
@@ -3078,11 +2414,11 @@ def main():
     validate_adset_budget_snapshot()
 
     logger.info(
-        "All production MERGEs completed."
+        "All production MERGEs completed"
     )
 
     # --------------------------------------------------------
-    # POST-LOAD VALIDATION
+    # M. POST-LOAD VALIDATION
     # --------------------------------------------------------
 
     validate_production_duplicates()
@@ -3091,10 +2427,14 @@ def main():
 
     validate_insight_snapshot()
 
+    # --------------------------------------------------------
+    # N. FRESHNESS LOGGING
+    # --------------------------------------------------------
+
     log_freshness()
 
     # --------------------------------------------------------
-    # SUCCESS
+    # O. SUCCESS
     # --------------------------------------------------------
 
     logger.info(
@@ -3111,13 +2451,12 @@ def main():
 
 
 # ============================================================
-# ENTRY POINT
+# 27. ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
 
     try:
-
         main()
 
     except Exception:
