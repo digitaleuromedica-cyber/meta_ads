@@ -1,15 +1,22 @@
-name: Meta Ads to BigQuery ETL
+
+name: Meta Ads ETL Pipeline
 
 on:
-  schedule:
-    # Every day 03:00 WIB = 20:00 UTC previous day
-    - cron: '0 20 * * *'
-
   workflow_dispatch:
+
+  schedule:
+    # Contoh: setiap hari pukul 07.00 WIB (00.00 UTC)
+    # Sesuaikan dengan cron scheduler lama kamu.
+    - cron: "0 0 * * *"
+
+permissions:
+  contents: read
 
 jobs:
   run-meta-ads-pipeline:
+    name: run-meta-ads-pipeline
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     env:
       META_ACCESS_TOKEN_ESC_ESL: ${{ secrets.META_ACCESS_TOKEN_ESC_ESL }}
@@ -17,27 +24,330 @@ jobs:
 
       GCP_PROJECT_ID: euromedica-495509
       BQ_DATASET_ID: raw
+
       META_API_VERSION: v20.0
-      INSIGHT_LOOKBACK_DAYS: "7"
+      INSIGHT_LOOKBACK_DAYS: 7
+
+      PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Checkout repository
+
+      # =====================================================
+      # 1. CHECKOUT REPOSITORY
+      # =====================================================
+
+      - name: Checkout Repository
         uses: actions/checkout@v7
 
-      - name: Set up Python
+      # =====================================================
+      # 2. SETUP PYTHON
+      # =====================================================
+
+      - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
+      # =====================================================
+      # 3. INSTALL DEPENDENCIES
+      # =====================================================
+
+      - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Authenticate to Google Cloud
+      # =====================================================
+      # 4. AUTHENTICATE GOOGLE CLOUD
+      # =====================================================
+
+      - name: Authenticate Google Cloud
         uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
+          create_credentials_file: true
+          export_environment_variables: true
+
+      # =====================================================
+      # 5. DIAGNOSE BIGQUERY CONNECTION
+      # =====================================================
+
+      - name: Diagnose BigQuery Connection
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import google.auth
+
+          from google.auth.transport.requests import Request
+          from google.cloud import bigquery
+
+          PROJECT_ID = os.getenv(
+              "GCP_PROJECT_ID",
+              "euromedica-495509"
+          )
+
+          DATASET_ID = os.getenv(
+              "BQ_DATASET_ID",
+              "raw"
+          )
+
+          print("=" * 60)
+          print("BIGQUERY CONNECTION DIAGNOSTICS")
+          print("=" * 60)
+
+          errors = []
+
+          # ---------------------------------------------
+          # TEST 1: GOOGLE AUTHENTICATION
+          # ---------------------------------------------
+
+          print("\n[TEST 1] Google Authentication")
+
+          try:
+              credentials, project = google.auth.default()
+
+              print(
+                  "Credential type:",
+                  type(credentials).__name__
+              )
+
+              print(
+                  "Service account:",
+                  getattr(
+                      credentials,
+                      "service_account_email",
+                      "Unknown"
+                  )
+              )
+
+              print(
+                  "Default project:",
+                  project
+              )
+
+              credentials.refresh(Request())
+
+              print(
+                  "Authentication: SUCCESS"
+              )
+
+          except Exception as exc:
+              print(
+                  "Authentication: FAILED"
+              )
+              print(
+                  "Error type:",
+                  type(exc).__name__
+              )
+              print(
+                  "Error:",
+                  str(exc)[:1000]
+              )
+
+              errors.append(
+                  "GOOGLE AUTHENTICATION"
+              )
+
+          # ---------------------------------------------
+          # TEST 2: BIGQUERY CLIENT
+          # ---------------------------------------------
+
+          print("\n[TEST 2] BigQuery Client")
+
+          try:
+              client = bigquery.Client(
+                  project=PROJECT_ID
+              )
+
+              print(
+                  "BigQuery project:",
+                  client.project
+              )
+
+              print(
+                  "BigQuery client: SUCCESS"
+              )
+
+          except Exception as exc:
+              print(
+                  "BigQuery client: FAILED"
+              )
+              print(
+                  "Error type:",
+                  type(exc).__name__
+              )
+              print(
+                  "Error:",
+                  str(exc)[:1000]
+              )
+
+              errors.append(
+                  "BIGQUERY CLIENT"
+              )
+              client = None
+
+          if client is None:
+              print(
+                  "\nCannot continue BigQuery tests."
+              )
+              sys.exit(1)
+
+          # ---------------------------------------------
+          # TEST 3: READ EXISTING BIGQUERY TABLE
+          # ---------------------------------------------
+
+          print(
+              "\n[TEST 3] Read Existing BigQuery Table"
+          )
+
+          table_id = (
+              f"{PROJECT_ID}."
+              f"{DATASET_ID}."
+              f"meta_ads"
+          )
+
+          try:
+              table = client.get_table(
+                  table_id
+              )
+
+              print(
+                  "Table:",
+                  table.full_table_id
+              )
+
+              print(
+                  "Number of rows:",
+                  table.num_rows
+              )
+
+              print(
+                  "Read table: SUCCESS"
+              )
+
+          except Exception as exc:
+              print(
+                  "Read table: FAILED"
+              )
+              print(
+                  "Error type:",
+                  type(exc).__name__
+              )
+              print(
+                  "Error:",
+                  str(exc)[:1000]
+              )
+
+              errors.append(
+                  "READ BIGQUERY TABLE"
+              )
+
+          # ---------------------------------------------
+          # TEST 4: EXECUTE BIGQUERY QUERY
+          # ---------------------------------------------
+
+          print(
+              "\n[TEST 4] Execute BigQuery Query"
+          )
+
+          try:
+              query = """
+                  SELECT
+                      1 AS test_result,
+                      CURRENT_TIMESTAMP() AS test_time
+              """
+
+              job = client.query(
+                  query
+              )
+
+              result = job.result()
+
+              for row in result:
+                  print(
+                      "Test result:",
+                      row.test_result
+                  )
+
+                  print(
+                      "BigQuery time:",
+                      row.test_time
+                  )
+
+              print(
+                  "Execute query: SUCCESS"
+              )
+
+          except Exception as exc:
+              print(
+                  "Execute query: FAILED"
+              )
+              print(
+                  "Error type:",
+                  type(exc).__name__
+              )
+              print(
+                  "Error:",
+                  str(exc)[:1500]
+              )
+
+              errors.append(
+                  "EXECUTE BIGQUERY QUERY"
+              )
+
+          # ---------------------------------------------
+          # DIAGNOSTIC SUMMARY
+          # ---------------------------------------------
+
+          print("\n" + "=" * 60)
+          print("DIAGNOSTIC SUMMARY")
+          print("=" * 60)
+
+          if errors:
+              print(
+                  "STATUS: FAILED"
+              )
+
+              print(
+                  "Failed tests:"
+              )
+
+              for error in errors:
+                  print(
+                      "-",
+                      error
+                  )
+
+              print(
+                  "\nBigQuery diagnostics failed."
+              )
+
+              sys.exit(1)
+
+          print(
+              "STATUS: SUCCESS"
+          )
+
+          print(
+              "All BigQuery tests passed."
+          )
+
+          print("=" * 60)
+          PY
+
+      # =====================================================
+      # 6. RUN META ADS ETL
+      # =====================================================
 
       - name: Run Meta Ads ETL
-        run: python src/meta_ads_etl.py
+        run: |
+          echo "========================================"
+          echo "STARTING META ADS ETL"
+          echo "========================================"
+
+          python src/meta_ads_etl.py
+
+          echo "========================================"
+          echo "META ADS ETL FINISHED"
+          echo "========================================"
