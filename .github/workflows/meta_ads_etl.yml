@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
 
   schedule:
-    # Contoh: setiap hari pukul 07.00 WIB (00.00 UTC)
-    # Sesuaikan dengan cron scheduler lama kamu.
+    # Contoh: setiap hari pukul 07.00 WIB
+    # Pertahankan cron lama jika jadwalmu berbeda.
     - cron: "0 0 * * *"
 
 permissions:
@@ -27,39 +27,37 @@ jobs:
 
       META_API_VERSION: v20.0
       INSIGHT_LOOKBACK_DAYS: 7
-
       PYTHONUNBUFFERED: "1"
 
     steps:
-
-      # =====================================================
-      # 1. CHECKOUT REPOSITORY
-      # =====================================================
+      # ==========================================
+      # 1. CHECKOUT
+      # ==========================================
 
       - name: Checkout Repository
         uses: actions/checkout@v7
 
-      # =====================================================
+      # ==========================================
       # 2. SETUP PYTHON
-      # =====================================================
+      # ==========================================
 
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
-      # =====================================================
+      # ==========================================
       # 3. INSTALL DEPENDENCIES
-      # =====================================================
+      # ==========================================
 
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # =====================================================
-      # 4. AUTHENTICATE GOOGLE CLOUD
-      # =====================================================
+      # ==========================================
+      # 4. GOOGLE CLOUD AUTHENTICATION
+      # ==========================================
 
       - name: Authenticate Google Cloud
         uses: google-github-actions/auth@v3
@@ -68,18 +66,16 @@ jobs:
           create_credentials_file: true
           export_environment_variables: true
 
-      # =====================================================
-      # 5. DIAGNOSE BIGQUERY CONNECTION
-      # =====================================================
+      # ==========================================
+      # 5. BIGQUERY CONNECTION CHECK
+      # ==========================================
 
-      - name: Diagnose BigQuery Connection
+      - name: Check BigQuery Connection
         run: |
           python - <<'PY'
           import os
           import sys
           import google.auth
-
-          from google.auth.transport.requests import Request
           from google.cloud import bigquery
 
           PROJECT_ID = os.getenv(
@@ -93,113 +89,63 @@ jobs:
           )
 
           print("=" * 60)
-          print("BIGQUERY CONNECTION DIAGNOSTICS")
+          print("BIGQUERY CONNECTION CHECK")
           print("=" * 60)
 
-          errors = []
+          # --------------------------------------
+          # CHECK 1: CREDENTIAL INFORMATION
+          # --------------------------------------
 
-          # ---------------------------------------------
-          # TEST 1: GOOGLE AUTHENTICATION
-          # ---------------------------------------------
+          print("\n[CHECK 1] Credentials")
 
-          print("\n[TEST 1] Google Authentication")
-
-          try:
-              credentials, project = google.auth.default()
-
-              print(
-                  "Credential type:",
-                  type(credentials).__name__
-              )
-
-              print(
-                  "Service account:",
-                  getattr(
-                      credentials,
-                      "service_account_email",
-                      "Unknown"
-                  )
-              )
-
-              print(
-                  "Default project:",
-                  project
-              )
-
-              credentials.refresh(Request())
-
-              print(
-                  "Authentication: SUCCESS"
-              )
-
-          except Exception as exc:
-              print(
-                  "Authentication: FAILED"
-              )
-              print(
-                  "Error type:",
-                  type(exc).__name__
-              )
-              print(
-                  "Error:",
-                  str(exc)[:1000]
-              )
-
-              errors.append(
-                  "GOOGLE AUTHENTICATION"
-              )
-
-          # ---------------------------------------------
-          # TEST 2: BIGQUERY CLIENT
-          # ---------------------------------------------
-
-          print("\n[TEST 2] BigQuery Client")
-
-          try:
-              client = bigquery.Client(
-                  project=PROJECT_ID
-              )
-
-              print(
-                  "BigQuery project:",
-                  client.project
-              )
-
-              print(
-                  "BigQuery client: SUCCESS"
-              )
-
-          except Exception as exc:
-              print(
-                  "BigQuery client: FAILED"
-              )
-              print(
-                  "Error type:",
-                  type(exc).__name__
-              )
-              print(
-                  "Error:",
-                  str(exc)[:1000]
-              )
-
-              errors.append(
-                  "BIGQUERY CLIENT"
-              )
-              client = None
-
-          if client is None:
-              print(
-                  "\nCannot continue BigQuery tests."
-              )
-              sys.exit(1)
-
-          # ---------------------------------------------
-          # TEST 3: READ EXISTING BIGQUERY TABLE
-          # ---------------------------------------------
+          credentials, default_project = google.auth.default()
 
           print(
-              "\n[TEST 3] Read Existing BigQuery Table"
+              "Credential type:",
+              type(credentials).__name__
           )
+
+          print(
+              "Service account:",
+              getattr(
+                  credentials,
+                  "service_account_email",
+                  "Unknown"
+              )
+          )
+
+          print(
+              "Default project:",
+              default_project
+          )
+
+          # Do not manually refresh unscoped credentials.
+          # BigQuery client handles authentication.
+
+          # --------------------------------------
+          # CHECK 2: BIGQUERY CLIENT
+          # --------------------------------------
+
+          print("\n[CHECK 2] BigQuery Client")
+
+          client = bigquery.Client(
+              project=PROJECT_ID
+          )
+
+          print(
+              "Project:",
+              client.project
+          )
+
+          print(
+              "BigQuery client initialized."
+          )
+
+          # --------------------------------------
+          # CHECK 3: READ PRODUCTION TABLE
+          # --------------------------------------
+
+          print("\n[CHECK 3] Read Production Table")
 
           table_id = (
               f"{PROJECT_ID}."
@@ -208,9 +154,7 @@ jobs:
           )
 
           try:
-              table = client.get_table(
-                  table_id
-              )
+              table = client.get_table(table_id)
 
               print(
                   "Table:",
@@ -218,38 +162,31 @@ jobs:
               )
 
               print(
-                  "Number of rows:",
+                  "Rows:",
                   table.num_rows
               )
 
               print(
-                  "Read table: SUCCESS"
+                  "READ TABLE: SUCCESS"
               )
 
           except Exception as exc:
               print(
-                  "Read table: FAILED"
+                  "READ TABLE: FAILED"
               )
+
               print(
-                  "Error type:",
-                  type(exc).__name__
-              )
-              print(
-                  "Error:",
-                  str(exc)[:1000]
+                  type(exc).__name__,
+                  str(exc)[:1500]
               )
 
-              errors.append(
-                  "READ BIGQUERY TABLE"
-              )
+              sys.exit(1)
 
-          # ---------------------------------------------
-          # TEST 4: EXECUTE BIGQUERY QUERY
-          # ---------------------------------------------
+          # --------------------------------------
+          # CHECK 4: EXECUTE BIGQUERY QUERY
+          # --------------------------------------
 
-          print(
-              "\n[TEST 4] Execute BigQuery Query"
-          )
+          print("\n[CHECK 4] Execute Query")
 
           try:
               query = """
@@ -258,11 +195,7 @@ jobs:
                       CURRENT_TIMESTAMP() AS test_time
               """
 
-              job = client.query(
-                  query
-              )
-
-              result = job.result()
+              result = client.query(query).result()
 
               for row in result:
                   print(
@@ -276,69 +209,29 @@ jobs:
                   )
 
               print(
-                  "Execute query: SUCCESS"
+                  "EXECUTE QUERY: SUCCESS"
               )
 
           except Exception as exc:
               print(
-                  "Execute query: FAILED"
+                  "EXECUTE QUERY: FAILED"
               )
+
               print(
-                  "Error type:",
-                  type(exc).__name__
-              )
-              print(
-                  "Error:",
+                  type(exc).__name__,
                   str(exc)[:1500]
-              )
-
-              errors.append(
-                  "EXECUTE BIGQUERY QUERY"
-              )
-
-          # ---------------------------------------------
-          # DIAGNOSTIC SUMMARY
-          # ---------------------------------------------
-
-          print("\n" + "=" * 60)
-          print("DIAGNOSTIC SUMMARY")
-          print("=" * 60)
-
-          if errors:
-              print(
-                  "STATUS: FAILED"
-              )
-
-              print(
-                  "Failed tests:"
-              )
-
-              for error in errors:
-                  print(
-                      "-",
-                      error
-                  )
-
-              print(
-                  "\nBigQuery diagnostics failed."
               )
 
               sys.exit(1)
 
-          print(
-              "STATUS: SUCCESS"
-          )
-
-          print(
-              "All BigQuery tests passed."
-          )
-
+          print("\n" + "=" * 60)
+          print("BIGQUERY CONNECTION: SUCCESS")
           print("=" * 60)
           PY
 
-      # =====================================================
+      # ==========================================
       # 6. RUN META ADS ETL
-      # =====================================================
+      # ==========================================
 
       - name: Run Meta Ads ETL
         run: |
