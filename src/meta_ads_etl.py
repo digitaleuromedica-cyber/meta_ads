@@ -1969,6 +1969,15 @@ def validate_production_relationships():
 # ============================================================
 
 def validate_insight_snapshot():
+    """
+    Validate that the rolling insight snapshot and production metrics agree.
+
+    Production uses MERGE and intentionally preserves rows that are no longer
+    returned by the current Meta API response. Therefore, production row_count
+    can be greater than staging row_count even when all business metrics match.
+    Row count is logged as a diagnostic, while metric mismatches still fail
+    the ETL.
+    """
 
     query = f"""
         WITH staging AS (
@@ -1980,9 +1989,7 @@ def validate_insight_snapshot():
                 SUM(reach) AS reach,
                 SUM(clicks) AS clicks,
                 SUM(leads) AS leads
-
             FROM `{STAGING_INSIGHTS_TABLE}`
-
             GROUP BY business
         ),
 
@@ -1995,57 +2002,40 @@ def validate_insight_snapshot():
                 SUM(reach) AS reach,
                 SUM(clicks) AS clicks,
                 SUM(leads) AS leads
-
             FROM `{INSIGHTS_TABLE}`
-
             WHERE date BETWEEN
                 DATE('{INSIGHT_START_DATE}')
                 AND DATE('{INSIGHT_END_DATE}')
-
-            AND business IN (
-                'ESC',
-                'ESL',
-                'EHL',
-                'SKIN+',
-                'SLIM+'
-            )
-
+              AND business IN (
+                  'ESC',
+                  'ESL',
+                  'EHL',
+                  'SKIN+',
+                  'SLIM+'
+              )
             GROUP BY business
         )
 
         SELECT
             s.business,
-
-            s.row_count = p.row_count
+            s.row_count AS staging_row_count,
+            COALESCE(p.row_count, 0) AS production_row_count,
+            s.row_count = COALESCE(p.row_count, 0)
                 AS row_count_match,
-
-            s.spend = p.spend
-                AS spend_match,
-
-            s.impressions = p.impressions
-                AS impressions_match,
-
-            s.reach = p.reach
-                AS reach_match,
-
-            s.clicks = p.clicks
-                AS clicks_match,
-
-            s.leads = p.leads
-                AS leads_match
-
+            s.spend = p.spend AS spend_match,
+            s.impressions = p.impressions AS impressions_match,
+            s.reach = p.reach AS reach_match,
+            s.clicks = p.clicks AS clicks_match,
+            s.leads = p.leads AS leads_match
         FROM staging AS s
-
         LEFT JOIN production AS p
             USING (business)
-
         ORDER BY s.business
     """
 
     df = client.query(query).to_dataframe()
 
-    cols = [
-        "row_count_match",
+    metric_cols = [
         "spend_match",
         "impressions_match",
         "reach_match",
@@ -2056,25 +2046,32 @@ def validate_insight_snapshot():
     passed = (
         not df.empty
         and len(df) == len(ACCOUNT_MAP)
-        and df[cols]
-        .fillna(False)
-        .all()
-        .all()
+        and df[metric_cols].fillna(False).all().all()
     )
 
     if not passed:
-
         logger.error(
-            "Insight snapshot mismatch:\n%s",
+            "Insight snapshot metric mismatch:\\n%s",
             df.to_string(index=False)
         )
-
         raise RuntimeError(
-            "Insight staging vs production validation failed"
+            "Insight staging vs production metric validation failed"
+        )
+
+    row_count_mismatches = df.loc[~df["row_count_match"].fillna(False)]
+
+    if not row_count_mismatches.empty:
+        logger.warning(
+            "Insight row counts differ between staging and production. "
+            "This is allowed for MERGE-based historical preservation; "
+            "metric totals must still match. Details:\\n%s",
+            row_count_mismatches[
+                ["business", "staging_row_count", "production_row_count"]
+            ].to_string(index=False)
         )
 
     logger.info(
-        "Insight staging vs production: PASS\n%s",
+        "Insight staging vs production metric validation: PASS\\n%s",
         df.to_string(index=False)
     )
 
