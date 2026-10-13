@@ -5,9 +5,7 @@ on:
   workflow_dispatch:
 
   schedule:
-    # Contoh: setiap hari pukul 07.00 WIB
-    # Pertahankan cron lama jika jadwalmu berbeda.
-    - cron: "0 0 * * *"
+    - cron: "0 19 * * *"
 
 permissions:
   contents: read
