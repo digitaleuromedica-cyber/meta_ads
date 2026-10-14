@@ -150,23 +150,49 @@ STAGING_INSIGHTS_TABLE = (
 )
 
 
+
 # ============================================================
 # 3. RUN INFORMATION
 # ============================================================
 
+from zoneinfo import ZoneInfo
+
+JAKARTA_TIMEZONE = ZoneInfo("Asia/Jakarta")
+
+# Timestamp ETL tetap UTC untuk BigQuery dan audit
 RUN_TIMESTAMP = datetime.now(timezone.utc)
 
+# Tanggal operasional menggunakan timezone Jakarta
+RUN_DATE_JAKARTA = RUN_TIMESTAMP.astimezone(
+    JAKARTA_TIMEZONE
+).date()
+
+# Opsi A: ambil data sampai kemarin (H-1)
 INSIGHT_END_DATE = (
-    RUN_TIMESTAMP.date()
-    - timedelta(days=1)
+    RUN_DATE_JAKARTA - timedelta(days=1)
 )
 
+# Rolling lookback, default 7 hari termasuk end_date
 INSIGHT_START_DATE = (
     INSIGHT_END_DATE
     - timedelta(days=INSIGHT_LOOKBACK_DAYS - 1)
 )
 
+logger.info(
+    "ETL run UTC: %s | Jakarta date: %s",
+    RUN_TIMESTAMP.isoformat(),
+    RUN_DATE_JAKARTA
+)
+
+logger.info(
+    "Insights lookback=%s days | range=%s -> %s",
+    INSIGHT_LOOKBACK_DAYS,
+    INSIGHT_START_DATE,
+    INSIGHT_END_DATE
+)
+
 client = bigquery.Client(project=PROJECT_ID)
+
 
 
 # ============================================================
