@@ -35,6 +35,7 @@ import time
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from urllib.parse import unquote
 
 import pandas as pd
 import requests
@@ -80,9 +81,38 @@ LEAD_ACTION_TYPE = (
     "onsite_conversion.messaging_conversation_started_7d"
 )
 
+# Transient Meta API errors. Code 17 (user request limit)
+# is handled separately with a longer cooldown.
 RETRYABLE_META_CODES = {
-    1, 2, 4, 17, 32, 613
+    1, 2, 4, 32, 613
 }
+
+USER_REQUEST_LIMIT_CODE = 17
+
+# Code 17 means the token owner's API quota is exhausted.
+# Retrying aggressively only consumes more of the same quota,
+# so use a small number of long cooldowns instead.
+RATE_LIMIT_MAX_RETRIES = int(
+    os.getenv("META_RATE_LIMIT_MAX_RETRIES", "2")
+)
+
+RATE_LIMIT_MAX_SLEEP_SECONDS = int(
+    os.getenv("META_RATE_LIMIT_MAX_SLEEP_SECONDS", "900")
+)
+
+REQUEST_PACING_SECONDS = float(
+    os.getenv("META_REQUEST_PACING_SECONDS", "1.0")
+)
+
+USAGE_THRESHOLD_PCT = float(
+    os.getenv("META_USAGE_THRESHOLD_PCT", "85")
+)
+
+USAGE_HEADERS = (
+    "X-Business-Use-Case-Usage",
+    "X-App-Usage",
+    "X-Ad-Account-Usage",
+)
 
 TOKENS = {
     "ESC_ESL": os.getenv("META_ACCESS_TOKEN_ESC_ESL"),
@@ -286,6 +316,183 @@ def get_action_value(actions, action_type):
 # 6. META API REQUEST
 # ============================================================
 
+class MetaUserRateLimitError(RuntimeError):
+    """
+    Meta user-level request limit reached (error code 17).
+
+    The access token owner has exhausted its API quota. This is
+    an external condition, not an ETL bug, and requires a long
+    cooldown (or reduced/concurrent-free usage) to resolve.
+    """
+
+
+def parse_usage_headers(response):
+    """
+    Parse Meta API rate-limit usage headers.
+
+    Supported headers:
+    - X-Business-Use-Case-Usage
+    - X-App-Usage
+    - X-Ad-Account-Usage
+
+    Returns the highest observed percentage per metric and the
+    longest estimated time to regain access.
+    """
+
+    usage = {
+        "call_count": 0.0,
+        "total_cputime": 0.0,
+        "total_time": 0.0,
+        "estimated_time_to_regain_access": 0,
+        "sources": [],
+    }
+
+    for header in USAGE_HEADERS:
+
+        raw = response.headers.get(header)
+
+        if not raw:
+            continue
+
+        try:
+            data = json.loads(unquote(raw))
+
+        except (ValueError, TypeError):
+            logger.debug(
+                "Unable to parse usage header %s",
+                header
+            )
+            continue
+
+        entries = []
+
+        if isinstance(data, dict):
+
+            metric_keys = (
+                "call_count",
+                "total_cputime",
+                "total_time"
+            )
+
+            if any(key in data for key in metric_keys):
+                entries.append(data)
+
+            else:
+                for value in data.values():
+
+                    if isinstance(value, list):
+                        entries.extend(
+                            item
+                            for item in value
+                            if isinstance(item, dict)
+                        )
+
+                    elif isinstance(value, dict):
+                        entries.append(value)
+
+        for entry in entries:
+
+            for metric in (
+                "call_count",
+                "total_cputime",
+                "total_time"
+            ):
+
+                try:
+                    value = float(entry.get(metric, 0) or 0)
+
+                except (TypeError, ValueError):
+                    value = 0.0
+
+                if value > usage[metric]:
+                    usage[metric] = value
+
+            try:
+                regain = int(
+                    entry.get(
+                        "estimated_time_to_regain_access",
+                        0
+                    ) or 0
+                )
+
+            except (TypeError, ValueError):
+                regain = 0
+
+            if (
+                regain
+                > usage["estimated_time_to_regain_access"]
+            ):
+                usage["estimated_time_to_regain_access"] = (
+                    regain
+                )
+
+        usage["sources"].append(header)
+
+    return usage
+
+
+def log_usage(usage):
+
+    if not usage["sources"]:
+        return
+
+    logger.info(
+        "Meta API usage | call_count=%.1f%% | "
+        "total_cputime=%.1f%% | total_time=%.1f%% | "
+        "regain_access=%ss | sources=%s",
+        usage["call_count"],
+        usage["total_cputime"],
+        usage["total_time"],
+        usage["estimated_time_to_regain_access"],
+        ",".join(usage["sources"])
+    )
+
+
+def throttle_from_usage(usage):
+    """
+    Sleep before the next request when usage is near the limit.
+
+    Prevents hitting code 17 proactively by slowing down while
+    there is still headroom.
+    """
+
+    if not usage["sources"]:
+        return
+
+    log_usage(usage)
+
+    peak = max(
+        usage["call_count"],
+        usage["total_cputime"],
+        usage["total_time"]
+    )
+
+    if peak < USAGE_THRESHOLD_PCT:
+        return
+
+    wait = float(
+        usage["estimated_time_to_regain_access"]
+    )
+
+    if wait <= 0:
+        wait = max(peak - USAGE_THRESHOLD_PCT, 1.0)
+
+    wait = min(
+        wait,
+        float(RATE_LIMIT_MAX_SLEEP_SECONDS)
+    )
+
+    logger.warning(
+        "Meta API usage at %.1f%% (threshold %.0f%%). "
+        "Throttling for %.1fs",
+        peak,
+        USAGE_THRESHOLD_PCT,
+        wait
+    )
+
+    time.sleep(wait)
+
+
 def meta_get(
     url,
     access_token,
@@ -299,7 +506,11 @@ def meta_get(
     if "access_token=" not in url:
         request_params["access_token"] = access_token
 
-    for attempt in range(1, max_retries + 1):
+    retries = 0
+
+    while retries < max_retries:
+
+        retries += 1
 
         try:
 
@@ -308,6 +519,8 @@ def meta_get(
                 params=request_params,
                 timeout=90
             )
+
+            usage = parse_usage_headers(response)
 
             try:
                 payload = response.json()
@@ -326,6 +539,11 @@ def meta_get(
                     raise RuntimeError(
                         f"Meta API error: {payload['error']}"
                     )
+
+                throttle_from_usage(usage)
+
+                if REQUEST_PACING_SECONDS > 0:
+                    time.sleep(REQUEST_PACING_SECONDS)
 
                 return payload
 
@@ -349,13 +567,56 @@ def meta_get(
                 f"message={message}"
             )
 
+            if code == USER_REQUEST_LIMIT_CODE:
+
+                log_usage(usage)
+
+                regain = usage[
+                    "estimated_time_to_regain_access"
+                ]
+
+                wait = (
+                    float(regain)
+                    if regain > 0
+                    else float(RATE_LIMIT_MAX_SLEEP_SECONDS)
+                )
+
+                wait = min(
+                    wait,
+                    float(RATE_LIMIT_MAX_SLEEP_SECONDS)
+                )
+
+                if retries >= RATE_LIMIT_MAX_RETRIES:
+
+                    raise MetaUserRateLimitError(
+                        "Meta user request limit reached "
+                        "(code=17). The access token owner "
+                        "has exhausted its API quota. "
+                        f"retries={retries} | "
+                        f"estimated_time_to_regain_access="
+                        f"{regain}s | {detail}"
+                    )
+
+                logger.warning(
+                    "Meta user request limit (code=17) | "
+                    "retry %s/%s in %.1fs | %s",
+                    retries,
+                    RATE_LIMIT_MAX_RETRIES,
+                    wait,
+                    detail
+                )
+
+                time.sleep(wait)
+
+                continue
+
             retryable = (
                 response.status_code == 429
                 or response.status_code >= 500
                 or code in RETRYABLE_META_CODES
             )
 
-            if not retryable or attempt == max_retries:
+            if not retryable or retries >= max_retries:
                 raise RuntimeError(
                     f"Meta API request failed: {detail}"
                 )
@@ -365,7 +626,7 @@ def meta_get(
             requests.Timeout
         ) as exc:
 
-            if attempt == max_retries:
+            if retries >= max_retries:
                 raise RuntimeError(
                     f"Meta API network failure: {exc}"
                 ) from exc
@@ -373,14 +634,14 @@ def meta_get(
             detail = str(exc)
 
         wait = (
-            min(2 ** attempt, 60)
+            min(2 ** retries, 60)
             + random.uniform(0, 1)
         )
 
         logger.warning(
             "Retrying Meta API (%s/%s) "
             "after %.1fs: %s",
-            attempt,
+            retries,
             max_retries,
             wait,
             detail

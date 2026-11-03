@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+# Serialize runs so a manual trigger never overlaps a scheduled
+# run. Overlapping runs double Meta API usage and exhaust the
+# token owner's request quota faster.
+concurrency:
+  group: meta-ads-etl
+  cancel-in-progress: false
+
 jobs:
   run-meta-ads-pipeline:
     name: run-meta-ads-pipeline

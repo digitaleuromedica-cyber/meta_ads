@@ -107,6 +107,7 @@ Tabel staging (sementara, di-truncate setiap run):
 - **Runner:** `ubuntu-24.04`.
 - **Python:** `3.13`.
 - **Timeout job:** 60 menit.
+- **Concurrency:** run diserialisasi (group `meta-ads-etl`) agar tidak tumpang tindih.
 
 Workflow: `.github/workflows/meta_ads_etl.yml`.
 
@@ -131,6 +132,10 @@ Tahapan workflow:
 | `INSIGHT_LOOKBACK_DAYS` | `7` | Jumlah hari lookback insights (harus >= 1) |
 | `META_ACCESS_TOKEN_ESC_ESL` | — | Token untuk akun ESC & ESL |
 | `META_ACCESS_TOKEN_EHL_SKIN_SLIM` | — | Token untuk EHL, SKIN+, SLIM+ |
+| `META_RATE_LIMIT_MAX_RETRIES` | `2` | Jumlah percobaan ulang khusus error code 17 |
+| `META_RATE_LIMIT_MAX_SLEEP_SECONDS` | `900` | Batas maksimal jeda (detik) saat kena rate limit |
+| `META_REQUEST_PACING_SECONDS` | `1.0` | Jeda antar-request Meta API (detik) |
+| `META_USAGE_THRESHOLD_PCT` | `85` | Ambang usage (persen) sebelum throttling |
 
 ### GitHub Secrets
 
@@ -145,8 +150,12 @@ Tahapan workflow:
 - `INSIGHT_END_DATE` = tanggal Jakarta hari ini − 1 hari (H-1).
 - `INSIGHT_START_DATE` = `INSIGHT_END_DATE` − (`INSIGHT_LOOKBACK_DAYS` − 1).
 - `LIMIT` pagination = 500 baris per halaman.
-- Retry Meta API: maksimal 8 percobaan, exponential backoff (maks 60 detik + jitter).
-- Kode error yang di-retry: `1, 2, 4, 17, 32, 613`, HTTP `429`, dan HTTP `>= 500`.
+- Retry Meta API transien: maksimal 8 percobaan, exponential backoff (maks 60 detik + jitter).
+- Kode error transien yang di-retry: `1, 2, 4, 32, 613`, HTTP `429`, dan HTTP `>= 500`.
+- **Error code 17 (user request limit)** ditangani terpisah: maksimal `META_RATE_LIMIT_MAX_RETRIES` percobaan dengan jeda panjang (mengikuti `estimated_time_to_regain_access`, maksimal `META_RATE_LIMIT_MAX_SLEEP_SECONDS`). Jika tetap gagal, pipeline berhenti dengan `MetaUserRateLimitError`.
+- **Usage header** (`X-Business-Use-Case-Usage`, `X-App-Usage`, `X-Ad-Account-Usage`) dibaca setiap response dan di-log; request di-throttle saat usage mencapai `META_USAGE_THRESHOLD_PCT`.
+- **Pacing** antar-request = `META_REQUEST_PACING_SECONDS` untuk mencegah limit tercapai.
+- Workflow memakai `concurrency` group `meta-ads-etl` agar run manual tidak tumpang tindih dengan run terjadwal.
 
 ## 6. Struktur Repository
 
@@ -269,6 +278,7 @@ python src/meta_ads_etl.py
 | `Duplicate ad account IDs in ACCOUNT_MAP` | Account ID ganda di konfigurasi |
 | `Meta API request failed: HTTP=... code=...` | Token invalid/expired, izin kurang, atau rate limit |
 | `Meta API network failure` | Koneksi/timeout setelah semua retry |
+| `MetaUserRateLimitError: ... (code=17)` | Kuota user pemilik token habis; tunggu reset atau kurangi pemakaian token |
 | `<name> extraction returned zero rows` | Tidak ada data dikembalikan (cek akun/token/range) |
 | `<name>: invalid or duplicate primary keys` | Duplikat atau key kosong pada hasil extract |
 | `<N> ads missing from current Meta, BigQuery and direct lookup` | Ad benar-benar tidak dapat diresolusi |
