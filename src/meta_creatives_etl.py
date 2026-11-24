@@ -110,6 +110,15 @@ USAGE_HEADERS = (
     "X-Ad-Account-Usage",
 )
 
+# Business Use Case (per ad account / per IG account) rate limits.
+# 80004 = ads management ("too many calls to this ad-account"),
+# 80000 = ads insights, 80002 = Instagram. Like code 17, these need
+# a cooldown until the ad account's usage window resets.
+BUC_RATE_LIMIT_CODES = {
+    80000, 80001, 80002, 80003, 80004, 80005,
+    80006, 80008, 80009, 80014,
+}
+
 TOKENS = {
     "ESC_ESL": os.getenv("META_ACCESS_TOKEN_ESC_ESL"),
     "EHL_SKIN_SLIM": os.getenv("META_ACCESS_TOKEN_EHL_SKIN_SLIM"),
@@ -227,15 +236,37 @@ def validate_environment():
 # ============================================================
 
 class MetaUserRateLimitError(RuntimeError):
-    """Meta user-level request limit reached (error code 17)."""
+    """
+    Meta rate limit reached: user-level (code 17) or ad-account /
+    Business Use Case level (codes 800xx, e.g. 80004).
+    """
+
+
+def _num(value):
+
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def parse_usage_headers(response):
+    """
+    Parse Meta rate-limit headers into percentages and a wait time
+    in SECONDS.
+
+    - X-Business-Use-Case-Usage: estimated_time_to_regain_access is
+      in MINUTES, converted to seconds here.
+    - X-Ad-Account-Usage: acc_id_util_pct (percent) and
+      reset_time_duration (seconds).
+    - X-App-Usage: percentages only.
+    """
 
     usage = {
         "call_count": 0.0,
         "total_cputime": 0.0,
         "total_time": 0.0,
+        "acc_id_util_pct": 0.0,
         "estimated_time_to_regain_access": 0,
         "sources": [],
     }
@@ -252,6 +283,24 @@ def parse_usage_headers(response):
         except (ValueError, TypeError):
             logger.debug("Unable to parse usage header %s", header)
             continue
+
+        if header == "X-Ad-Account-Usage" and isinstance(data, dict):
+
+            usage["acc_id_util_pct"] = max(
+                usage["acc_id_util_pct"], _num(data.get("acc_id_util_pct"))
+            )
+
+            usage["estimated_time_to_regain_access"] = max(
+                usage["estimated_time_to_regain_access"],
+                int(_num(data.get("reset_time_duration")))
+            )
+
+            usage["sources"].append(header)
+            continue
+
+        regain_to_seconds = (
+            60 if header == "X-Business-Use-Case-Usage" else 1
+        )
 
         entries = []
 
@@ -275,12 +324,9 @@ def parse_usage_headers(response):
                     value = 0.0
                 usage[metric] = max(usage[metric], value)
 
-            try:
-                regain = int(
-                    entry.get("estimated_time_to_regain_access", 0) or 0
-                )
-            except (TypeError, ValueError):
-                regain = 0
+            regain = int(
+                _num(entry.get("estimated_time_to_regain_access"))
+            ) * regain_to_seconds
 
             usage["estimated_time_to_regain_access"] = max(
                 usage["estimated_time_to_regain_access"], regain
@@ -298,10 +344,12 @@ def log_usage(usage):
 
     logger.info(
         "Meta API usage | call_count=%.1f%% | total_cputime=%.1f%% | "
-        "total_time=%.1f%% | regain_access=%ss | sources=%s",
+        "total_time=%.1f%% | ad_account=%.1f%% | regain_access=%ss | "
+        "sources=%s",
         usage["call_count"],
         usage["total_cputime"],
         usage["total_time"],
+        usage["acc_id_util_pct"],
         usage["estimated_time_to_regain_access"],
         ",".join(usage["sources"])
     )
@@ -315,7 +363,10 @@ def throttle_from_usage(usage):
     log_usage(usage)
 
     peak = max(
-        usage["call_count"], usage["total_cputime"], usage["total_time"]
+        usage["call_count"],
+        usage["total_cputime"],
+        usage["total_time"],
+        usage["acc_id_util_pct"],
     )
 
     if peak < USAGE_THRESHOLD_PCT:
@@ -389,7 +440,10 @@ def meta_get(url, access_token, params=None, max_retries=8):
                 f"subcode={error.get('error_subcode')} | message={message}"
             )
 
-            if code == USER_REQUEST_LIMIT_CODE:
+            if (
+                code == USER_REQUEST_LIMIT_CODE
+                or code in BUC_RATE_LIMIT_CODES
+            ):
 
                 log_usage(usage)
 
@@ -403,16 +457,15 @@ def meta_get(url, access_token, params=None, max_retries=8):
 
                 if retries >= RATE_LIMIT_MAX_RETRIES:
                     raise MetaUserRateLimitError(
-                        "Meta user request limit reached (code=17). "
+                        f"Meta rate limit reached (code={code}). "
                         f"retries={retries} | "
                         f"estimated_time_to_regain_access={regain}s | "
                         f"{detail}"
                     )
 
                 logger.warning(
-                    "Meta user request limit (code=17) | retry %s/%s "
-                    "in %.1fs | %s",
-                    retries, RATE_LIMIT_MAX_RETRIES, wait, detail
+                    "Meta rate limit (code=%s) | retry %s/%s in %.1fs | %s",
+                    code, retries, RATE_LIMIT_MAX_RETRIES, wait, detail
                 )
 
                 time.sleep(wait)
