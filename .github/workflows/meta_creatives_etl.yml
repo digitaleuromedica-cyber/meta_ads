@@ -1,0 +1,212 @@
+name: Meta Creatives ETL Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_archived:
+        description: "Include ARCHIVED ads (one-off historical backfill)"
+        type: boolean
+        default: false
+      ig_refresh_all:
+        description: "Re-fetch all Instagram media, not only new IDs"
+        type: boolean
+        default: false
+      page_limit:
+        description: "Ads per page (lower to 50 if Meta says reduce data)"
+        type: string
+        default: "100"
+
+  schedule:
+    # 21:00 UTC = 04:00 WIB, two hours after the Meta Ads ETL (19:00 UTC)
+    - cron: "0 21 * * *"
+
+permissions:
+  contents: read
+
+# Same group as the Meta Ads ETL on purpose: both workflows use the
+# same Meta tokens, so they queue behind each other instead of running
+# at the same time and burning the token owner's request quota.
+concurrency:
+  group: meta-ads-etl
+  cancel-in-progress: false
+
+jobs:
+  run-meta-creatives-pipeline:
+    name: run-meta-creatives-pipeline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      META_ACCESS_TOKEN_ESC_ESL: ${{ secrets.META_ACCESS_TOKEN_ESC_ESL }}
+      META_ACCESS_TOKEN_EHL_SKIN_SLIM: ${{ secrets.META_ACCESS_TOKEN_EHL_SKIN_SLIM }}
+
+      GCP_PROJECT_ID: euromedica-495509
+      BQ_DATASET_ID: raw
+
+      META_API_VERSION: v20.0
+      PYTHONUNBUFFERED: "1"
+
+      # Scheduled runs have no inputs, so these fall back to the defaults
+      CREATIVE_INCLUDE_ARCHIVED: ${{ inputs.include_archived && 'true' || 'false' }}
+      IG_MEDIA_REFRESH_ALL: ${{ inputs.ig_refresh_all && 'true' || 'false' }}
+      CREATIVE_PAGE_LIMIT: ${{ inputs.page_limit || '100' }}
+      FETCH_IG_MEDIA: "true"
+
+    steps:
+      # ==========================================
+      # 1. CHECKOUT
+      # ==========================================
+
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      # ==========================================
+      # 2. SETUP PYTHON
+      # ==========================================
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # ==========================================
+      # 3. INSTALL DEPENDENCIES
+      # ==========================================
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ==========================================
+      # 4. GOOGLE CLOUD AUTHENTICATION
+      # ==========================================
+
+      - name: Authenticate Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          create_credentials_file: true
+          export_environment_variables: true
+
+      # ==========================================
+      # 5. BIGQUERY CONNECTION CHECK
+      # ==========================================
+
+      - name: Check BigQuery Connection
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import google.auth
+          from google.cloud import bigquery
+
+          PROJECT_ID = os.getenv("GCP_PROJECT_ID", "euromedica-495509")
+          DATASET_ID = os.getenv("BQ_DATASET_ID", "raw")
+
+          print("=" * 60)
+          print("BIGQUERY CONNECTION CHECK")
+          print("=" * 60)
+
+          # --------------------------------------
+          # CHECK 1: CREDENTIAL INFORMATION
+          # --------------------------------------
+
+          print("\n[CHECK 1] Credentials")
+
+          credentials, default_project = google.auth.default()
+
+          print("Credential type:", type(credentials).__name__)
+          print(
+              "Service account:",
+              getattr(credentials, "service_account_email", "Unknown")
+          )
+          print("Default project:", default_project)
+
+          # --------------------------------------
+          # CHECK 2: BIGQUERY CLIENT
+          # --------------------------------------
+
+          print("\n[CHECK 2] BigQuery Client")
+
+          client = bigquery.Client(project=PROJECT_ID)
+
+          print("Project:", client.project)
+          print("BigQuery client initialized.")
+
+          # --------------------------------------
+          # CHECK 3: DATASET ACCESS
+          # --------------------------------------
+          # Checks the dataset, not a table: on the first run the
+          # creative tables do not exist yet and the ETL creates them.
+
+          print("\n[CHECK 3] Dataset Access")
+
+          try:
+              dataset = client.get_dataset(f"{PROJECT_ID}.{DATASET_ID}")
+
+              print("Dataset:", dataset.full_dataset_id)
+              print("Location:", dataset.location)
+
+              for name in ("meta_ad_creatives", "meta_instagram_media"):
+                  table_id = f"{PROJECT_ID}.{DATASET_ID}.{name}"
+                  try:
+                      table = client.get_table(table_id)
+                      print(f"{name}: exists | rows={table.num_rows}")
+                  except Exception:
+                      print(f"{name}: not found (will be created by ETL)")
+
+              print("DATASET ACCESS: SUCCESS")
+
+          except Exception as exc:
+              print("DATASET ACCESS: FAILED")
+              print(type(exc).__name__, str(exc)[:1500])
+              sys.exit(1)
+
+          # --------------------------------------
+          # CHECK 4: EXECUTE BIGQUERY QUERY
+          # --------------------------------------
+
+          print("\n[CHECK 4] Execute Query")
+
+          try:
+              query = """
+                  SELECT
+                      1 AS test_result,
+                      CURRENT_TIMESTAMP() AS test_time
+              """
+
+              for row in client.query(query).result():
+                  print("Test result:", row.test_result)
+                  print("BigQuery time:", row.test_time)
+
+              print("EXECUTE QUERY: SUCCESS")
+
+          except Exception as exc:
+              print("EXECUTE QUERY: FAILED")
+              print(type(exc).__name__, str(exc)[:1500])
+              sys.exit(1)
+
+          print("\n" + "=" * 60)
+          print("BIGQUERY CONNECTION: SUCCESS")
+          print("=" * 60)
+          PY
+
+      # ==========================================
+      # 6. RUN META CREATIVES ETL
+      # ==========================================
+
+      - name: Run Meta Creatives ETL
+        run: |
+          echo "========================================"
+          echo "STARTING META CREATIVES ETL"
+          echo "include_archived=${CREATIVE_INCLUDE_ARCHIVED}"
+          echo "ig_refresh_all=${IG_MEDIA_REFRESH_ALL}"
+          echo "page_limit=${CREATIVE_PAGE_LIMIT}"
+          echo "========================================"
+
+          python src/meta_creatives_etl.py
+
+          echo "========================================"
+          echo "META CREATIVES ETL FINISHED"
+          echo "========================================"
