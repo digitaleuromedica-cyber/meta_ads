@@ -17,8 +17,9 @@ on:
         default: "100"
 
   schedule:
-    # 21:00 UTC = 04:00 WIB, two hours after the Meta Ads ETL (19:00 UTC)
-    - cron: "0 21 * * *"
+    # 22:00 UTC = 05:00 WIB, three hours after the Meta Ads ETL (19:00 UTC),
+    # so the ad-account usage window has reset
+    - cron: "0 22 * * *"
 
 permissions:
   contents: read
@@ -34,7 +35,7 @@ jobs:
   run-meta-creatives-pipeline:
     name: run-meta-creatives-pipeline
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180   # room for several 15-min rate-limit cooldowns
 
     env:
       META_ACCESS_TOKEN_ESC_ESL: ${{ secrets.META_ACCESS_TOKEN_ESC_ESL }}
@@ -51,6 +52,14 @@ jobs:
       IG_MEDIA_REFRESH_ALL: ${{ inputs.ig_refresh_all && 'true' || 'false' }}
       CREATIVE_PAGE_LIMIT: ${{ inputs.page_limit || '100' }}
       FETCH_IG_MEDIA: "true"
+
+      # Ad-account rate limits (code 80004) are per ad account and shared
+      # with the Meta Ads ETL. Go slower and wait out the limit instead
+      # of failing.
+      META_REQUEST_PACING_SECONDS: "3"     # pause between calls (default 1)
+      META_USAGE_THRESHOLD_PCT: "70"       # start slowing down earlier (default 85)
+      META_RATE_LIMIT_MAX_RETRIES: "5"     # cooldowns before giving up (default 2)
+      META_RATE_LIMIT_MAX_SLEEP_SECONDS: "900"   # max 15 min per cooldown
 
     steps:
       # ==========================================
