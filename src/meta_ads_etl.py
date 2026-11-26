@@ -1,4 +1,3 @@
-
 """
 Meta Marketing API -> BigQuery Production ETL
 
@@ -24,6 +23,20 @@ Strategy:
 - Production tables are never truncated
 - Missing ads are checked against historical BigQuery
   and recovered from Meta API when possible
+
+Rate limiting (prevents code 17 / 4 / 613 / 80000-series errors):
+- Usage headers are read on every response (BUC, app, ad account,
+  insights throttle) and the script slows down at 75% usage,
+  before Meta blocks the token
+- BUC estimated_time_to_regain_access is in MINUTES and is
+  converted to seconds
+- Rate-limit errors get escalating cooldowns (5/10/15/20 min)
+  with a total cooldown budget per run, never quick retries
+- Insights are pulled with an async report job (much lighter
+  on CPU-time quota than synchronous paging)
+- Missing-ad recovery looks up ads in batches of 50 IDs per call
+  instead of one call per ad
+- Short pause between ad accounts that share a token
 """
 
 import json
@@ -81,37 +94,108 @@ LEAD_ACTION_TYPE = (
     "onsite_conversion.messaging_conversation_started_7d"
 )
 
-# Transient Meta API errors. Code 17 (user request limit)
-# is handled separately with a longer cooldown.
-RETRYABLE_META_CODES = {
-    1, 2, 4, 32, 613
+# ------------------------------------------------------------
+# Rate limiting
+# ------------------------------------------------------------
+
+# Short-lived Meta errors: quick exponential backoff is fine.
+TRANSIENT_META_CODES = {
+    1, 2
+}
+
+# Rate-limit errors: retrying quickly only burns more quota,
+# so these always get a long cooldown.
+#   4      = app request limit
+#   17     = user (token owner) request limit
+#   32     = page request limit
+#   613    = calls within one hour exceeded
+#   800xx  = business use case (ads management / insights) limits
+RATE_LIMIT_CODES = {
+    4, 17, 32, 613,
+    80000, 80001, 80002, 80003, 80004, 80005,
+    80006, 80008, 80009, 80014
 }
 
 USER_REQUEST_LIMIT_CODE = 17
 
-# Code 17 means the token owner's API quota is exhausted.
-# Retrying aggressively only consumes more of the same quota,
-# so use a small number of long cooldowns instead.
+# How many rate-limit cooldowns a single request may take.
 RATE_LIMIT_MAX_RETRIES = int(
-    os.getenv("META_RATE_LIMIT_MAX_RETRIES", "2")
+    os.getenv("META_RATE_LIMIT_MAX_RETRIES", "4")
 )
 
+# Escalating cooldowns (seconds) for the 1st, 2nd, 3rd... hit.
+RATE_LIMIT_COOLDOWNS = [
+    int(value)
+    for value in os.getenv(
+        "META_RATE_LIMIT_COOLDOWNS",
+        "300,600,900,1200"
+    ).split(",")
+    if value.strip()
+] or [900]
+
 RATE_LIMIT_MAX_SLEEP_SECONDS = int(
-    os.getenv("META_RATE_LIMIT_MAX_SLEEP_SECONDS", "900")
+    os.getenv("META_RATE_LIMIT_MAX_SLEEP_SECONDS", "1800")
+)
+
+# Total seconds the whole run may spend in rate-limit cooldowns
+# before giving up (keeps the job inside its CI timeout).
+RATE_LIMIT_TOTAL_BUDGET_SECONDS = int(
+    os.getenv("META_RATE_LIMIT_TOTAL_BUDGET_SECONDS", "3600")
 )
 
 REQUEST_PACING_SECONDS = float(
     os.getenv("META_REQUEST_PACING_SECONDS", "1.0")
 )
 
+# Start slowing down at this usage %, well before Meta blocks.
 USAGE_THRESHOLD_PCT = float(
-    os.getenv("META_USAGE_THRESHOLD_PCT", "85")
+    os.getenv("META_USAGE_THRESHOLD_PCT", "75")
 )
 
-USAGE_HEADERS = (
-    "X-Business-Use-Case-Usage",
-    "X-App-Usage",
-    "X-Ad-Account-Usage",
+# Proactive throttle scales from MIN (at threshold) to MAX (at 100%).
+USAGE_THROTTLE_MIN_SECONDS = float(
+    os.getenv("META_USAGE_THROTTLE_MIN_SECONDS", "60")
+)
+
+USAGE_THROTTLE_MAX_SECONDS = float(
+    os.getenv("META_USAGE_THROTTLE_MAX_SECONDS", "600")
+)
+
+# Pause between ad accounts (several accounts share one token).
+ACCOUNT_PAUSE_SECONDS = float(
+    os.getenv("META_ACCOUNT_PAUSE_SECONDS", "15")
+)
+
+# Async insights report jobs
+INSIGHTS_ASYNC = (
+    os.getenv("META_INSIGHTS_ASYNC", "true").lower()
+    in ("1", "true", "yes")
+)
+
+ASYNC_POLL_SECONDS = float(
+    os.getenv("META_ASYNC_POLL_SECONDS", "20")
+)
+
+ASYNC_TIMEOUT_SECONDS = float(
+    os.getenv("META_ASYNC_TIMEOUT_SECONDS", "1800")
+)
+
+# Max object IDs per ?ids= lookup call (Meta allows 50).
+LOOKUP_BATCH_SIZE = 50
+
+USAGE_HEADERS = {
+    "X-Business-Use-Case-Usage": "buc",
+    "X-App-Usage": "app",
+    "X-Ad-Account-Usage": "account",
+    "X-FB-Ads-Insights-Throttle": "insights",
+}
+
+USAGE_PCT_KEYS = (
+    "call_count",
+    "total_cputime",
+    "total_time",
+    "acc_id_util_pct",
+    "app_id_util_pct",
 )
 
 TOKENS = {
@@ -312,18 +396,34 @@ def get_action_value(actions, action_type):
     return int(round(total))
 
 
+def chunked(items, size):
+
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
 # ============================================================
 # 6. META API REQUEST
 # ============================================================
 
 class MetaUserRateLimitError(RuntimeError):
     """
-    Meta user-level request limit reached (error code 17).
+    Meta rate limit still active after all cooldowns
+    (code 17 user limit, or app / business use case limits).
 
-    The access token owner has exhausted its API quota. This is
-    an external condition, not an ETL bug, and requires a long
-    cooldown (or reduced/concurrent-free usage) to resolve.
+    This is an external condition, not an ETL bug. It means the
+    token is being used faster than its quota allows, often
+    because something else is using the same token at the same
+    time (another job, an overlapping run, Ads Manager activity
+    by the token owner).
     """
+
+
+# Total seconds spent in rate-limit cooldowns during this run
+_rate_limit_slept_seconds = 0.0
+
+# Log the API access tier warning only once
+_access_tier_warned = False
 
 
 def parse_usage_headers(response):
@@ -331,23 +431,26 @@ def parse_usage_headers(response):
     Parse Meta API rate-limit usage headers.
 
     Supported headers:
-    - X-Business-Use-Case-Usage
+    - X-Business-Use-Case-Usage  (estimated_time_to_regain_access
+                                  is in MINUTES)
     - X-App-Usage
-    - X-Ad-Account-Usage
+    - X-Ad-Account-Usage         (reset_time_duration is in SECONDS)
+    - X-FB-Ads-Insights-Throttle
 
-    Returns the highest observed percentage per metric and the
-    longest estimated time to regain access.
+    Returns the highest usage % seen across all headers, a
+    per-header breakdown, the longest time to regain access
+    (in seconds) and the API access tier if reported.
     """
 
     usage = {
-        "call_count": 0.0,
-        "total_cputime": 0.0,
-        "total_time": 0.0,
-        "estimated_time_to_regain_access": 0,
+        "peak_pct": 0.0,
+        "details": {},
+        "regain_seconds": 0.0,
+        "access_tier": None,
         "sources": [],
     }
 
-    for header in USAGE_HEADERS:
+    for header, short_name in USAGE_HEADERS.items():
 
         raw = response.headers.get(header)
 
@@ -368,16 +471,11 @@ def parse_usage_headers(response):
 
         if isinstance(data, dict):
 
-            metric_keys = (
-                "call_count",
-                "total_cputime",
-                "total_time"
-            )
-
-            if any(key in data for key in metric_keys):
+            if any(key in data for key in USAGE_PCT_KEYS):
                 entries.append(data)
 
             else:
+                # BUC format: {"<account_id>": [ {...}, ... ]}
                 for value in data.values():
 
                     if isinstance(value, list):
@@ -392,59 +490,89 @@ def parse_usage_headers(response):
 
         for entry in entries:
 
-            for metric in (
-                "call_count",
-                "total_cputime",
-                "total_time"
-            ):
+            for metric in USAGE_PCT_KEYS:
 
-                try:
-                    value = float(entry.get(metric, 0) or 0)
+                if metric not in entry:
+                    continue
 
-                except (TypeError, ValueError):
-                    value = 0.0
+                value = safe_float(entry.get(metric))
 
-                if value > usage[metric]:
-                    usage[metric] = value
+                key = f"{short_name}.{metric}"
 
-            try:
-                regain = int(
-                    entry.get(
-                        "estimated_time_to_regain_access",
-                        0
-                    ) or 0
+                usage["details"][key] = max(
+                    usage["details"].get(key, 0.0),
+                    value
                 )
 
-            except (TypeError, ValueError):
-                regain = 0
-
-            if (
-                regain
-                > usage["estimated_time_to_regain_access"]
-            ):
-                usage["estimated_time_to_regain_access"] = (
-                    regain
+                usage["peak_pct"] = max(
+                    usage["peak_pct"],
+                    value
                 )
 
-        usage["sources"].append(header)
+            # BUC reports this in MINUTES
+            regain_seconds = (
+                safe_float(
+                    entry.get("estimated_time_to_regain_access")
+                )
+                * 60
+            )
+
+            # Ad account usage reports this in SECONDS
+            reset_seconds = safe_float(
+                entry.get("reset_time_duration")
+            )
+
+            usage["regain_seconds"] = max(
+                usage["regain_seconds"],
+                regain_seconds,
+                reset_seconds
+            )
+
+            tier = entry.get("ads_api_access_tier")
+
+            if tier:
+                usage["access_tier"] = tier
+
+        usage["sources"].append(short_name)
 
     return usage
 
 
-def log_usage(usage):
+def log_usage(usage, force=False):
+
+    global _access_tier_warned
 
     if not usage["sources"]:
         return
 
-    logger.info(
-        "Meta API usage | call_count=%.1f%% | "
-        "total_cputime=%.1f%% | total_time=%.1f%% | "
-        "regain_access=%ss | sources=%s",
-        usage["call_count"],
-        usage["total_cputime"],
-        usage["total_time"],
-        usage["estimated_time_to_regain_access"],
-        ",".join(usage["sources"])
+    tier = usage.get("access_tier") or ""
+
+    if "development" in tier.lower() and not _access_tier_warned:
+
+        logger.warning(
+            "Meta app is on '%s' for the Marketing API. "
+            "Its rate limits are very low; request Ads "
+            "Management Standard Access to raise them.",
+            tier
+        )
+
+        _access_tier_warned = True
+
+    level = (
+        logging.INFO
+        if force or usage["peak_pct"] >= 50
+        else logging.DEBUG
+    )
+
+    logger.log(
+        level,
+        "Meta API usage | peak=%.1f%% | regain_access=%.0fs | %s",
+        usage["peak_pct"],
+        usage["regain_seconds"],
+        ", ".join(
+            f"{key}={value:.1f}%"
+            for key, value in sorted(usage["details"].items())
+        )
     )
 
 
@@ -452,8 +580,11 @@ def throttle_from_usage(usage):
     """
     Sleep before the next request when usage is near the limit.
 
-    Prevents hitting code 17 proactively by slowing down while
-    there is still headroom.
+    Prevents code 17 proactively by slowing down while there is
+    still headroom. The wait scales from
+    USAGE_THROTTLE_MIN_SECONDS at the threshold to
+    USAGE_THROTTLE_MAX_SECONDS at 100%, or uses Meta's own
+    regain-access estimate when it gives one.
     """
 
     if not usage["sources"]:
@@ -461,21 +592,32 @@ def throttle_from_usage(usage):
 
     log_usage(usage)
 
-    peak = max(
-        usage["call_count"],
-        usage["total_cputime"],
-        usage["total_time"]
-    )
+    peak = usage["peak_pct"]
 
     if peak < USAGE_THRESHOLD_PCT:
         return
 
-    wait = float(
-        usage["estimated_time_to_regain_access"]
-    )
+    if usage["regain_seconds"] > 0:
 
-    if wait <= 0:
-        wait = max(peak - USAGE_THRESHOLD_PCT, 1.0)
+        wait = usage["regain_seconds"]
+
+    else:
+
+        span = max(100.0 - USAGE_THRESHOLD_PCT, 1.0)
+
+        fraction = min(
+            (peak - USAGE_THRESHOLD_PCT) / span,
+            1.0
+        )
+
+        wait = (
+            USAGE_THROTTLE_MIN_SECONDS
+            + fraction
+            * (
+                USAGE_THROTTLE_MAX_SECONDS
+                - USAGE_THROTTLE_MIN_SECONDS
+            )
+        )
 
     wait = min(
         wait,
@@ -484,7 +626,7 @@ def throttle_from_usage(usage):
 
     logger.warning(
         "Meta API usage at %.1f%% (threshold %.0f%%). "
-        "Throttling for %.1fs",
+        "Throttling for %.0fs before the next call",
         peak,
         USAGE_THRESHOLD_PCT,
         wait
@@ -493,7 +635,63 @@ def throttle_from_usage(usage):
     time.sleep(wait)
 
 
-def meta_get(
+def rate_limit_cooldown(attempt, usage):
+    """
+    Cooldown for the Nth rate-limit hit on one request:
+    the escalating schedule or Meta's estimate, whichever
+    is longer, capped, plus jitter.
+    """
+
+    index = min(
+        attempt - 1,
+        len(RATE_LIMIT_COOLDOWNS) - 1
+    )
+
+    wait = max(
+        float(usage["regain_seconds"]),
+        float(RATE_LIMIT_COOLDOWNS[index])
+    )
+
+    wait = min(
+        wait,
+        float(RATE_LIMIT_MAX_SLEEP_SECONDS)
+    )
+
+    return wait + random.uniform(0, 15)
+
+
+def rate_limit_sleep(wait, detail):
+    """
+    Sleep for a rate-limit cooldown while enforcing the total
+    cooldown budget for the whole run.
+    """
+
+    global _rate_limit_slept_seconds
+
+    remaining = (
+        RATE_LIMIT_TOTAL_BUDGET_SECONDS
+        - _rate_limit_slept_seconds
+    )
+
+    if remaining <= 0:
+
+        raise MetaUserRateLimitError(
+            "Meta rate limit still active and the run's "
+            "cooldown budget is used up "
+            f"({RATE_LIMIT_TOTAL_BUDGET_SECONDS}s). "
+            "Check whether another job or person is using "
+            f"the same token. | {detail}"
+        )
+
+    wait = min(wait, remaining)
+
+    time.sleep(wait)
+
+    _rate_limit_slept_seconds += wait
+
+
+def meta_request(
+    method,
     url,
     access_token,
     params=None,
@@ -506,19 +704,30 @@ def meta_get(
     if "access_token=" not in url:
         request_params["access_token"] = access_token
 
-    retries = 0
+    transient_attempts = 0
+    rate_limit_attempts = 0
 
-    while retries < max_retries:
+    while True:
 
-        retries += 1
+        detail = None
 
         try:
 
-            response = requests.get(
-                url,
-                params=request_params,
-                timeout=90
-            )
+            if method == "POST":
+
+                response = requests.post(
+                    url,
+                    data=request_params,
+                    timeout=90
+                )
+
+            else:
+
+                response = requests.get(
+                    url,
+                    params=request_params,
+                    timeout=90
+                )
 
             usage = parse_usage_headers(response)
 
@@ -528,16 +737,17 @@ def meta_get(
             except ValueError:
                 payload = None
 
-            if response.ok:
+            error = (
+                payload.get("error")
+                if isinstance(payload, dict)
+                else None
+            )
+
+            if response.ok and not error:
 
                 if not isinstance(payload, dict):
                     raise RuntimeError(
                         "Meta API returned invalid JSON structure"
-                    )
-
-                if "error" in payload:
-                    raise RuntimeError(
-                        f"Meta API error: {payload['error']}"
                     )
 
                 throttle_from_usage(usage)
@@ -547,11 +757,7 @@ def meta_get(
 
                 return payload
 
-            error = (
-                payload.get("error", {})
-                if isinstance(payload, dict)
-                else {}
-            )
+            error = error or {}
 
             code = error.get("code")
 
@@ -567,56 +773,68 @@ def meta_get(
                 f"message={message}"
             )
 
-            if code == USER_REQUEST_LIMIT_CODE:
+            # ------------------------------------------------
+            # Rate limits: long cooldown, never a quick retry
+            # ------------------------------------------------
 
-                log_usage(usage)
+            if (
+                code in RATE_LIMIT_CODES
+                or response.status_code == 429
+            ):
 
-                regain = usage[
-                    "estimated_time_to_regain_access"
-                ]
+                rate_limit_attempts += 1
 
-                wait = (
-                    float(regain)
-                    if regain > 0
-                    else float(RATE_LIMIT_MAX_SLEEP_SECONDS)
-                )
+                log_usage(usage, force=True)
 
-                wait = min(
-                    wait,
-                    float(RATE_LIMIT_MAX_SLEEP_SECONDS)
-                )
+                if rate_limit_attempts > RATE_LIMIT_MAX_RETRIES:
 
-                if retries >= RATE_LIMIT_MAX_RETRIES:
-
-                    raise MetaUserRateLimitError(
-                        "Meta user request limit reached "
-                        "(code=17). The access token owner "
-                        "has exhausted its API quota. "
-                        f"retries={retries} | "
-                        f"estimated_time_to_regain_access="
-                        f"{regain}s | {detail}"
+                    owner_note = (
+                        "The access token owner has exhausted "
+                        "its API quota. "
+                        if code == USER_REQUEST_LIMIT_CODE
+                        else ""
                     )
 
+                    raise MetaUserRateLimitError(
+                        "Meta rate limit still active after "
+                        f"{RATE_LIMIT_MAX_RETRIES} cooldowns. "
+                        f"{owner_note}"
+                        f"cooldown_used="
+                        f"{_rate_limit_slept_seconds:.0f}s | "
+                        f"{detail}"
+                    )
+
+                wait = rate_limit_cooldown(
+                    rate_limit_attempts,
+                    usage
+                )
+
                 logger.warning(
-                    "Meta user request limit (code=17) | "
-                    "retry %s/%s in %.1fs | %s",
-                    retries,
+                    "Meta rate limit | cooldown %s/%s for %.0fs "
+                    "(run total so far %.0fs of %ss) | %s",
+                    rate_limit_attempts,
                     RATE_LIMIT_MAX_RETRIES,
                     wait,
+                    _rate_limit_slept_seconds,
+                    RATE_LIMIT_TOTAL_BUDGET_SECONDS,
                     detail
                 )
 
-                time.sleep(wait)
+                rate_limit_sleep(wait, detail)
 
                 continue
 
+            # ------------------------------------------------
+            # Transient errors: short exponential backoff
+            # ------------------------------------------------
+
             retryable = (
-                response.status_code == 429
-                or response.status_code >= 500
-                or code in RETRYABLE_META_CODES
+                response.status_code >= 500
+                or code in TRANSIENT_META_CODES
+                or error.get("is_transient") is True
             )
 
-            if not retryable or retries >= max_retries:
+            if not retryable:
                 raise RuntimeError(
                     f"Meta API request failed: {detail}"
                 )
@@ -626,22 +844,25 @@ def meta_get(
             requests.Timeout
         ) as exc:
 
-            if retries >= max_retries:
-                raise RuntimeError(
-                    f"Meta API network failure: {exc}"
-                ) from exc
+            detail = f"network error: {exc}"
 
-            detail = str(exc)
+        transient_attempts += 1
+
+        if transient_attempts >= max_retries:
+            raise RuntimeError(
+                "Meta API request failed after "
+                f"{transient_attempts} attempts: {detail}"
+            )
 
         wait = (
-            min(2 ** retries, 60)
+            min(2 ** transient_attempts, 60)
             + random.uniform(0, 1)
         )
 
         logger.warning(
             "Retrying Meta API (%s/%s) "
             "after %.1fs: %s",
-            retries,
+            transient_attempts,
             max_retries,
             wait,
             detail
@@ -649,9 +870,111 @@ def meta_get(
 
         time.sleep(wait)
 
-    raise RuntimeError(
-        "Unexpected Meta API failure"
+
+def meta_get(
+    url,
+    access_token,
+    params=None,
+    max_retries=8
+):
+
+    return meta_request(
+        "GET",
+        url,
+        access_token,
+        params,
+        max_retries
     )
+
+
+def meta_post(
+    url,
+    access_token,
+    params=None,
+    max_retries=8
+):
+
+    return meta_request(
+        "POST",
+        url,
+        access_token,
+        params,
+        max_retries
+    )
+
+
+def fetch_objects_by_ids(
+    ids,
+    access_token,
+    fields
+):
+    """
+    Look up many Graph objects with one call per 50 IDs
+    (GET /?ids=a,b,c) instead of one call per object.
+
+    If a batch fails (one inaccessible ID fails the whole
+    batch), that batch falls back to single lookups.
+    Rate-limit errors are never swallowed.
+
+    Returns {object_id: object_dict} for the IDs found.
+    """
+
+    results = {}
+
+    for chunk in chunked(list(ids), LOOKUP_BATCH_SIZE):
+
+        try:
+
+            payload = meta_get(
+                f"{META_BASE_URL}/",
+                access_token,
+                {
+                    "ids": ",".join(chunk),
+                    "fields": fields
+                }
+            )
+
+            for object_id in chunk:
+
+                obj = payload.get(object_id)
+
+                if isinstance(obj, dict):
+                    results[object_id] = obj
+
+        except MetaUserRateLimitError:
+            raise
+
+        except Exception as exc:
+
+            logger.warning(
+                "Batch lookup failed for %s IDs, falling back "
+                "to single lookups: %s",
+                len(chunk),
+                exc
+            )
+
+            for object_id in chunk:
+
+                try:
+
+                    results[object_id] = meta_get(
+                        f"{META_BASE_URL}/{object_id}",
+                        access_token,
+                        {"fields": fields}
+                    )
+
+                except MetaUserRateLimitError:
+                    raise
+
+                except Exception as single_exc:
+
+                    logger.warning(
+                        "Single lookup failed | id=%s | %s",
+                        object_id,
+                        single_exc
+                    )
+
+    return results
 
 
 # ============================================================
@@ -844,6 +1167,94 @@ def extract_master(
 # 9. INSIGHTS EXTRACTION
 # ============================================================
 
+def run_async_insights(
+    business,
+    account_id,
+    token,
+    params
+):
+    """
+    Pull insights with an async report job:
+    1. POST /act_<id>/insights -> report_run_id
+    2. Poll /<report_run_id> until the job completes
+    3. Page through /<report_run_id>/insights
+
+    Async jobs are far lighter on the CPU-time part of the
+    rate-limit score than large synchronous insights queries.
+    """
+
+    payload = meta_post(
+        f"{META_BASE_URL}/act_{account_id}/insights",
+        token,
+        params
+    )
+
+    report_run_id = payload.get("report_run_id")
+
+    if not report_run_id:
+        raise RuntimeError(
+            "Async insights job did not return "
+            f"report_run_id: {payload}"
+        )
+
+    logger.info(
+        "Async insights job started | business=%s | "
+        "report_run_id=%s",
+        business,
+        report_run_id
+    )
+
+    deadline = time.monotonic() + ASYNC_TIMEOUT_SECONDS
+
+    while True:
+
+        status = meta_get(
+            f"{META_BASE_URL}/{report_run_id}",
+            token,
+            {
+                "fields": (
+                    "async_status,async_percent_completion"
+                )
+            }
+        )
+
+        job_status = status.get("async_status")
+
+        percent = safe_int(
+            status.get("async_percent_completion")
+        )
+
+        logger.info(
+            "Async insights job | business=%s | status=%s | %s%%",
+            business,
+            job_status,
+            percent
+        )
+
+        if job_status == "Job Completed" and percent >= 100:
+            break
+
+        if job_status in ("Job Failed", "Job Skipped"):
+            raise RuntimeError(
+                f"Async insights job {report_run_id} "
+                f"ended with status '{job_status}'"
+            )
+
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"Async insights job {report_run_id} did not "
+                f"finish within {ASYNC_TIMEOUT_SECONDS:.0f}s"
+            )
+
+        time.sleep(ASYNC_POLL_SECONDS)
+
+    return fetch_paginated(
+        f"{META_BASE_URL}/{report_run_id}/insights",
+        token,
+        {"limit": 500}
+    )
+
+
 def extract_insights(
     business,
     account_id,
@@ -870,20 +1281,48 @@ def extract_insights(
         "date_start"
     ]
 
-    rows = fetch_paginated(
-        f"{META_BASE_URL}/act_{account_id}/insights",
-        token,
-        {
-            "level": "ad",
-            "fields": ",".join(fields),
-            "time_range": json.dumps({
-                "since": str(INSIGHT_START_DATE),
-                "until": str(INSIGHT_END_DATE)
-            }),
-            "time_increment": 1,
-            "limit": 500
-        }
-    )
+    params = {
+        "level": "ad",
+        "fields": ",".join(fields),
+        "time_range": json.dumps({
+            "since": str(INSIGHT_START_DATE),
+            "until": str(INSIGHT_END_DATE)
+        }),
+        "time_increment": 1
+    }
+
+    rows = None
+
+    if INSIGHTS_ASYNC:
+
+        try:
+
+            rows = run_async_insights(
+                business,
+                account_id,
+                token,
+                params
+            )
+
+        except MetaUserRateLimitError:
+            raise
+
+        except RuntimeError as exc:
+
+            logger.warning(
+                "Async insights failed for %s, falling back "
+                "to synchronous request: %s",
+                business,
+                exc
+            )
+
+    if rows is None:
+
+        rows = fetch_paginated(
+            f"{META_BASE_URL}/act_{account_id}/insights",
+            token,
+            {**params, "limit": 500}
+        )
 
     output = []
 
@@ -960,7 +1399,19 @@ def extract_all():
         "insights": []
     }
 
-    for business, config in ACCOUNT_MAP.items():
+    for index, (business, config) in enumerate(
+        ACCOUNT_MAP.items()
+    ):
+
+        # Spread calls out; several accounts share one token
+        if index > 0 and ACCOUNT_PAUSE_SECONDS > 0:
+
+            logger.info(
+                "Pausing %.0fs before next account",
+                ACCOUNT_PAUSE_SECONDS
+            )
+
+            time.sleep(ACCOUNT_PAUSE_SECONDS)
 
         account_id = config["account_id"]
 
@@ -1257,6 +1708,19 @@ def get_existing_production_keys(
 # 14. RECOVER MISSING ADS
 # ============================================================
 
+AD_LOOKUP_FIELDS = ",".join([
+    "id",
+    "account_id",
+    "name",
+    "campaign_id",
+    "adset_id",
+    "status",
+    "effective_status",
+    "created_time",
+    "updated_time"
+])
+
+
 def recover_missing_ads(
     ads,
     insights
@@ -1266,7 +1730,7 @@ def recover_missing_ads(
 
     1. Check current extracted ads.
     2. Check historical BigQuery ads.
-    3. Try direct Meta API lookup by ad_id.
+    3. Look up the rest from Meta in batches of 50 IDs per call.
     4. Fail with detailed IDs if still unresolved.
 
     Insight rows are never deleted.
@@ -1313,8 +1777,13 @@ def recover_missing_ads(
         len(historical)
     )
 
-    recovered = []
-    unresolved = []
+    # --------------------------------------------------------
+    # Collect ads that need a Meta lookup, grouped by token
+    # --------------------------------------------------------
+
+    to_lookup = []
+
+    ids_by_token = {}
 
     for row in unique_missing.to_dict("records"):
 
@@ -1343,37 +1812,62 @@ def recover_missing_ads(
                 f"{business}/{account_id}/{ad_id}"
             )
 
-        # Try direct Meta API lookup
-        try:
+        to_lookup.append(row)
 
-            detail = meta_get(
-                f"{META_BASE_URL}/{ad_id}",
-                TOKENS[config["token_group"]],
-                {
-                    "fields": ",".join([
-                        "id",
-                        "account_id",
-                        "name",
-                        "campaign_id",
-                        "adset_id",
-                        "status",
-                        "effective_status",
-                        "created_time",
-                        "updated_time"
-                    ])
-                }
+        ids_by_token.setdefault(
+            config["token_group"],
+            set()
+        ).add(ad_id)
+
+    # --------------------------------------------------------
+    # Batched Meta lookups (50 IDs per call)
+    # --------------------------------------------------------
+
+    details = {}
+
+    for token_group, ad_ids in ids_by_token.items():
+
+        logger.info(
+            "Looking up %s missing ads from Meta | "
+            "token_group=%s | calls=%s",
+            len(ad_ids),
+            token_group,
+            -(-len(ad_ids) // LOOKUP_BATCH_SIZE)
+        )
+
+        details.update(
+            fetch_objects_by_ids(
+                sorted(ad_ids),
+                TOKENS[token_group],
+                AD_LOOKUP_FIELDS
             )
+        )
 
-        except Exception as exc:
+    recovered = []
+    unresolved = []
+
+    for row in to_lookup:
+
+        account_id = str(
+            row["ad_account_id"]
+        )
+
+        ad_id = str(
+            row["ad_id"]
+        )
+
+        business = row["business"]
+
+        detail = details.get(ad_id)
+
+        if detail is None:
 
             logger.warning(
                 "Cannot recover ad | "
-                "business=%s | account=%s | "
-                "ad_id=%s | %s",
+                "business=%s | account=%s | ad_id=%s",
                 business,
                 account_id,
-                ad_id,
-                exc
+                ad_id
             )
 
             unresolved.append(
@@ -2495,6 +2989,17 @@ def main():
         ", ".join(ACCOUNT_MAP)
     )
 
+    logger.info(
+        "Rate limiting | throttle_at=%.0f%% | cooldowns=%s | "
+        "max_cooldowns_per_request=%s | cooldown_budget=%ss | "
+        "async_insights=%s",
+        USAGE_THRESHOLD_PCT,
+        RATE_LIMIT_COOLDOWNS,
+        RATE_LIMIT_MAX_RETRIES,
+        RATE_LIMIT_TOTAL_BUDGET_SECONDS,
+        INSIGHTS_ASYNC
+    )
+
     # --------------------------------------------------------
     # A. ENVIRONMENT VALIDATION
     # --------------------------------------------------------
@@ -2544,7 +3049,7 @@ def main():
     # from the latest Meta /ads extraction.
     #
     # Check historical BigQuery first.
-    # If absent, try direct Meta lookup.
+    # If absent, try batched Meta lookup.
     # Never discard insights silently.
 
     ads = recover_missing_ads(
