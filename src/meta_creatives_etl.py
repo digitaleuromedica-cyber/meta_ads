@@ -45,7 +45,9 @@ import sys
 import time
 
 from datetime import datetime, timezone
-from urllib.parse import unquote
+from urllib.parse import (
+    parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+)
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -73,6 +75,10 @@ META_BASE_URL = f"https://graph.facebook.com/{META_API_VERSION}"
 # Creative fields make /ads responses heavy. If Meta returns
 # "Please reduce the amount of data", lower this to 50.
 ADS_PAGE_LIMIT = int(os.getenv("CREATIVE_PAGE_LIMIT", "100"))
+
+# On "Please reduce the amount of data" the page size is halved
+# automatically, down to this floor, instead of retrying the same request.
+MIN_PAGE_LIMIT = int(os.getenv("CREATIVE_MIN_PAGE_LIMIT", "5"))
 
 # /ads excludes ARCHIVED ads by default (same as the main ETL).
 # Set true once for a historical backfill of archived ads.
@@ -240,6 +246,21 @@ class MetaUserRateLimitError(RuntimeError):
     Meta rate limit reached: user-level (code 17) or ad-account /
     Business Use Case level (codes 800xx, e.g. 80004).
     """
+
+
+class MetaDataTooLargeError(RuntimeError):
+    """
+    Meta code 1 "Please reduce the amount of data you're asking for".
+    Retrying the same request never helps; ask for a smaller page.
+    """
+
+
+def is_too_much_data(code, message):
+
+    return (
+        code == 1
+        and "reduce the amount of data" in str(message or "").lower()
+    )
 
 
 def _num(value):
@@ -471,6 +492,11 @@ def meta_get(url, access_token, params=None, max_retries=8):
                 time.sleep(wait)
                 continue
 
+            if is_too_much_data(code, message):
+                raise MetaDataTooLargeError(
+                    f"Meta API response too large: {detail}"
+                )
+
             retryable = (
                 response.status_code == 429
                 or response.status_code >= 500
@@ -499,14 +525,53 @@ def meta_get(url, access_token, params=None, max_retries=8):
     raise RuntimeError("Unexpected Meta API failure")
 
 
+def with_limit(url, limit):
+    """Return a paging URL with its limit= parameter replaced."""
+
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["limit"] = str(limit)
+
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
 def fetch_paginated(url, access_token, params=None):
+    """
+    Follow cursor paging. If Meta says a page is too large, halve the
+    page size and request the same page again (cursors stay valid with
+    a different limit). The smaller size is kept for the rest of the run.
+    """
 
     output = []
     page = 1
 
-    payload = meta_get(url, access_token, params)
+    request_url = url
+    request_params = dict(params or {})
+    limit = int(request_params.get("limit", ADS_PAGE_LIMIT))
 
     while True:
+
+        try:
+            payload = meta_get(request_url, access_token, request_params)
+
+        except MetaDataTooLargeError:
+
+            if limit <= MIN_PAGE_LIMIT:
+                raise
+
+            limit = max(limit // 2, MIN_PAGE_LIMIT)
+
+            logger.warning(
+                "Page %s too large for Meta. Retrying with limit=%s",
+                page, limit
+            )
+
+            if request_params:
+                request_params["limit"] = limit
+            else:
+                request_url = with_limit(request_url, limit)
+
+            continue
 
         data = payload.get("data", [])
 
@@ -517,14 +582,16 @@ def fetch_paginated(url, access_token, params=None):
 
         output.extend(data)
 
-        logger.info("Page %s: %s rows", page, len(data))
+        logger.info("Page %s: %s rows (limit=%s)", page, len(data), limit)
 
         next_url = (payload.get("paging") or {}).get("next")
 
         if not next_url:
             return output
 
-        payload = meta_get(next_url, access_token)
+        # next_url already carries access_token, cursor and fields.
+        request_url = with_limit(next_url, limit)
+        request_params = None
         page += 1
 
 
